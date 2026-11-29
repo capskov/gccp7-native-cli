@@ -7,6 +7,7 @@ param(
     [string] $QtRoot = $env:GCCP7_QT_ROOT,
     [string] $GccpRoot = $env:GCCP7_INSTALL_ROOT,
     [switch] $DownloadQt,
+    [string] $SkillRoot = (Join-Path $env:USERPROFILE '.codex/skills'),
     [switch] $NoSkillInstall,
     [switch] $NoPersist
 )
@@ -71,7 +72,7 @@ if (!$NoPersist) {
     foreach ($key in $toolPaths.Keys) { [Environment]::SetEnvironmentVariable($key, $toolPaths[$key], 'User') }
 }
 if (!$NoSkillInstall) {
-    $skills = Join-Path $env:USERPROFILE '.codex/skills'
+    $skills = [IO.Path]::GetFullPath($SkillRoot)
     foreach ($name in @('gccp7-native-cli','gccp7-quota-reuse')) {
         $source = Join-Path $PSScriptRoot "skills/$name"
         $target = Join-Path $skills $name

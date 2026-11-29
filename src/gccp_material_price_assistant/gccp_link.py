@@ -32,11 +32,12 @@ class GccpLink:
         self.script = None
         self.pid = None
 
-    def connect(self):
+    def connect(self, *, pid=None):
         import frida
 
         device = frida.get_local_device()
-        matches = [p for p in device.enumerate_processes() if p.name.lower() == "gbe64.exe"]
+        matches = [p for p in device.enumerate_processes()
+                   if p.name.lower() == "gbe64.exe" and (pid is None or p.pid == pid)]
         if len(matches) != 1:
             raise RuntimeError("请打开一个广联达概算窗口，再连接。")
         self.pid = matches[0].pid

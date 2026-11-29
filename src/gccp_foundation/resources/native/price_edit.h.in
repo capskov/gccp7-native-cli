@@ -76,7 +76,7 @@ static bool nativeOperation(const QJsonObject &request, QJsonObject &out, QStrin
         out["selected_view"] = label;
         return true;
     }
-    if (op != "price.check" && op != "price.select") {
+    if (op != "price.check" && op != "price.select" && op != "price.direct") {
         error = "operation_not_allowed"; return false;
     }
     using Getter = QAbstractItemModel* (__fastcall *)(const void*);
@@ -116,6 +116,34 @@ static bool nativeOperation(const QJsonObject &request, QJsonObject &out, QStrin
     out["price_editable"] = bool(priceCell.flags() & Qt::ItemIsEditable);
     out["source_editable"] = bool(sourceCell.flags() & Qt::ItemIsEditable);
     if (op == "price.check") return true;
+    if (op == "price.direct") {
+        if (!out["price_editable"].toBool() || !out["source_editable"].toBool()) {
+            error = "direct_price_precondition_failed"; return false;
+        }
+        if (!prepareStage(request, "before-direct-zero-price", error)) return false;
+        QPointer<QAbstractItemModel> owner(model);
+        out["business_dispatches"] = 1;
+        const bool setterAccepted = model->setData(priceCell, target["price"].toString(), Qt::EditRole);
+        QModelIndex source;
+        int updatedRows = 0;
+        if (owner) for (int row = 0; row < owner->rowCount(); ++row) {
+            bool same = true;
+            for (int col = 0; col < 6; ++col)
+                if (owner->index(row, col).data().toString() != expected.at(col).toString()) same = false;
+            if (same) { source = owner->index(row, 8); ++updatedRows; }
+        }
+        if (updatedRows != 1 || !source.isValid()) { error = "direct_price_index_changed"; return false; }
+        const auto shown = source.sibling(source.row(), 6).data().toString();
+        bool shownOk = false, wantedOk = false;
+        const double actual = shown.toDouble(&shownOk);
+        const double wanted = target["price"].toString().toDouble(&wantedOk);
+        if (!shownOk || !wantedOk || qAbs(actual - wanted) > 0.000000001) {
+            error = "direct_price_setter_rejected"; return false;
+        }
+        out["setter_accepted"] = setterAccepted;
+        out["source_readback"] = source.data().toString();
+        return true;
+    }
     if (op == "price.select") {
         auto cell = priceCell.sibling(priceCell.row(), 0);
         if (!summaryView || !QMetaObject::invokeMethod(summaryView, "setCurrentIndex", Qt::DirectConnection,

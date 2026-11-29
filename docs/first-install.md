@@ -18,7 +18,9 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override "-
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-windows.ps1 -DownloadQt
 ~~~
 
-另开 PowerShell 和 Codex 新对话，让它们读取已安装的技能和用户工具链配置。
+安装脚本在 CLI 能通过 doctor 后安装两个技能，并写入实际 gccp.exe 路径。重开 PowerShell 和 Codex，让它们读取新的用户工具链变量和技能。
+
+验证 ZIP 时可以用全新安装路径和独立技能目录，例如 `-InstallRoot C:\GccpCliSmoke\cli -SkillRoot C:\GccpCliSmoke\skills -NoPersist`。正常安装采用默认路径。
 
 ~~~powershell
 $gccp = Join-Path $env:LOCALAPPDATA 'GCCP7-Native-CLI/venv/Scripts/gccp.exe'
@@ -30,6 +32,15 @@ $gccp = Join-Path $env:LOCALAPPDATA 'GCCP7-Native-CLI/venv/Scripts/gccp.exe'
 
 1. 打开测试工程并进入预算书。按 [README](../README.md#安装和绑定) 绑定文件，保留固定 state 和 runtime，保存返回的 project_id 和 inspector。
 2. 先用 native-inspect 完整回读，再用 quota-candidates 核实实际候选。用 runtime-prepare 验证目标分部和定额。成功后对单条套项核对名称、表达式、计价量、合价和工料机。
-3. 预检失败见 [诊断与恢复](diagnostics.md)。按原命令号处理未决回执。另见 [逐条命令参数](command-reference.md) 和 [西王佐恢复](wangzuo-recovery.md)。
+3. 关闭测试工程再打开，重跑回读并核对同一条数量和合价。预检失败见 [诊断与恢复](diagnostics.md)。按原命令号处理未决回执。另见 [逐条命令参数](command-reference.md) 和 [西王佐恢复](wangzuo-recovery.md)。
 
 独立查价可打开 ZIP 中的 price-assistant/GCCP7-Price-Assistant.exe，选择自己的市场价 SQLite。工程、报价库和现场账本由使用者在本机保存。
+
+## 启动、打开工程和弹窗
+
+1. 开启广联达概算计价，打开目标 GPB7。等加载完成并进入需要处理的单位工程预算书。
+2. 若打开过程中出现提示，先读窗口标题、提示正文和按钮。文件只读、工程冲突和定额库注册提示会影响后续能力。根据提示处理后再用 doctor、bind 和 native-inspect 核对窗口、单位工程及预算表。
+3. 若提示出现在写操作后，先查 command-status 和原 IPC。待核、无派发、已派发及已保存由回执和回读共同判断。界面关闭提示后也要重新回读，沿用原命令的核销流程。
+4. 人材机批量载价的“应用修改”确认由价格流程核对原生提示并操作。遇到含义不同的对话框，保留画面、原命令号和当前数据，按诊断说明处理。
+
+已安装技能中的 references/local-installation.md 记录 gccp.exe 的完整路径。自检会输出实际加载模块、版本和组件指纹匹配数。Qt、MSVC 和 Windows SDK 采用安装时解析的路径。若使用自定义目录，可在安装脚本中传入相应参数，路径须指向真实的 x64 工具链。支持的应用构建以随包的完整指纹为准。

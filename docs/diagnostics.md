@@ -33,3 +33,15 @@
 `DELETE_PREFLIGHT_TIMEOUT_NO_DISPATCH` 表示尚未登记删除意图，亦未派发。先等软件恢复响应，再核对当前工程文件身份及预算。
 `native_delete_no_effect_verified` 表示已核对删除后的目标及整表，均与原始快照一致。按新操作处理时先重新定位，已登记的原命令号只返回原回执。
 `native_delete_blocked_no_dispatch` 表示 `quota-delete-reconcile` 已核对原生选区或菜单拦截回执与完整预算树，确认删除未排队。删除预检可安全关闭普通弹出菜单，遇到模态对话框仍会停止。
+
+## 跨分部移动恢复
+
+出现 NEEDS_RECONCILIATION 时用 command-status 读取原命令。剪切可能立即删行，广联达可能自动保存。查看剪切和粘贴的派发次数，同时回读源分部和目的分部。
+
+若进程已经重启且确认剪切成功、粘贴零派发，在独立 probe 账本用 bind 绑定同一个已打开的 GPB7。保留原账本。
+
+~~~powershell
+& $gccp quota-move-reconcile --state $state --command-id $originalMoveCommand --probe-state $probeState --inspector $probeInspector --expected-sha256 $diskSha256
+~~~
+
+命令核对原剪切证据、重启后的完整预算和磁盘文件。证明只少了原剪切行时才更新原绑定。返回 replacement_required 时，按原回执所列定额、目标分部、数量、原价和主材恢复。原行含自定义换算或价量时，先核对恢复方案能否逐项保留。未知状态沿用同一命令号查证。

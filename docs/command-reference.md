@@ -14,10 +14,11 @@ options:
 ## gccp bind
 
 ~~~text
-usage: - bind [-h] --state STATE --runtime-root RUNTIME_ROOT --workcopy
-              WORKCOPY --expected-sha256 EXPECTED_SHA256
-              [--refresh-from-inspector REFRESH_FROM_INSPECTOR]
-              [--accept-price-updates] [--price-summary]
+usage: gccp bind [-h] --state STATE --runtime-root RUNTIME_ROOT
+                        --workcopy WORKCOPY --expected-sha256 EXPECTED_SHA256
+                        [--refresh-from-inspector REFRESH_FROM_INSPECTOR]
+                        [--reviewed-budget-sha256 REVIEWED_BUDGET_SHA256]
+                        [--accept-price-updates] [--price-summary]
 
 options:
   -h, --help            show this help message and exit
@@ -28,6 +29,9 @@ options:
   --refresh-from-inspector REFRESH_FROM_INSPECTOR
                         Refresh the same open project after a disk replacement
                         with unchanged verified budget
+  --reviewed-budget-sha256 REVIEWED_BUDGET_SHA256
+                        Explicit digest of the reviewed live budget headers
+                        and rows
   --accept-price-updates
                         With --refresh-from-inspector, accept operator-
                         confirmed price-only changes
@@ -144,15 +148,18 @@ options:
 ## gccp price-apply
 
 ~~~text
-usage: - price-apply [-h] --command-id COMMAND_ID --request REQUEST
-                     [--assistant-root ASSISTANT_ROOT]
-                     [--check-only | --select-only] --state STATE
-                     --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
+usage: gccp price-apply [-h] --command-id COMMAND_ID --request REQUEST
+                               [--native-direct]
+                               [--assistant-root ASSISTANT_ROOT]
+                               [--check-only | --select-only] --state STATE
+                               --runtime-root RUNTIME_ROOT --project-id
+                               PROJECT_ID
 
 options:
   -h, --help            show this help message and exit
   --command-id COMMAND_ID
   --request REQUEST
+  --native-direct       Set one reviewed market price through the native model
   --assistant-root ASSISTANT_ROOT
                         Existing Guangcai quotation adapter checkout
   --check-only
@@ -414,15 +421,18 @@ options:
 ## gccp material-edit
 
 ~~~text
-usage: - material-edit [-h] --state STATE --runtime-root RUNTIME_ROOT
-                       --project-id PROJECT_ID --command-id COMMAND_ID --path
-                       PATH --quota-code QUOTA_CODE --quota-quantity
-                       QUOTA_QUANTITY --quota-note QUOTA_NOTE --material-code
-                       MATERIAL_CODE --expected EXPECTED --value VALUE --field
-                       {name,content,quota-name,quota-note,concrete-grade}
-                       [--quota-name QUOTA_NAME] [--quota-unit QUOTA_UNIT]
-                       [--resource-content] [--select-quota SELECT_QUOTA]
-                       [--check-only]
+usage: gccp material-edit [-h] --state STATE --runtime-root
+                                 RUNTIME_ROOT --project-id PROJECT_ID
+                                 --command-id COMMAND_ID --path PATH
+                                 --quota-code QUOTA_CODE --quota-quantity
+                                 QUOTA_QUANTITY --quota-note QUOTA_NOTE
+                                 --material-code MATERIAL_CODE --expected
+                                 EXPECTED --value VALUE --field
+                                 {name,content,quota-name,quota-note,concrete-grade}
+                                 [--quota-name QUOTA_NAME]
+                                 [--quota-unit QUOTA_UNIT] [--resource-name]
+                                 [--resource-spec] [--resource-content]
+                                 [--select-quota SELECT_QUOTA] [--check-only]
 
 options:
   -h, --help            show this help message and exit
@@ -442,6 +452,9 @@ options:
                         Also match the full parent quota name
   --quota-unit QUOTA_UNIT
                         Also match the parent quota unit
+  --resource-name       Edit the name of one exact quota resource
+  --resource-spec       Edit the specification of one exact resource under the
+                        selected quota
   --resource-content    Edit the selected quota resource table, using its
                         resource row path
   --select-quota SELECT_QUOTA
@@ -779,4 +792,73 @@ options:
   -h, --help       show this help message and exit
   --db DB          Explicit SQLite input for historical workflows
   --review REVIEW
+~~~
+
+## gccp section-insert
+
+~~~text
+usage: gccp section-insert [-h] --state STATE --runtime-root
+                                  RUNTIME_ROOT --project-id PROJECT_ID
+                                  --command-id COMMAND_ID --path PATH
+                                  --expected EXPECTED
+                                  [--quota-anchor | --child] [--wrap-existing]
+                                  [--check-only]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --path PATH
+  --expected EXPECTED
+  --quota-anchor        Insert a blank quota into an empty section
+  --child               Insert beneath the reviewed section
+  --wrap-existing       Authorize wrapping direct quotas when creating the
+                        first child
+  --check-only
+~~~
+
+## gccp quota-move
+
+~~~text
+usage: gccp quota-move [-h] --state STATE --runtime-root RUNTIME_ROOT
+                              --project-id PROJECT_ID --command-id COMMAND_ID
+                              --path PATH --destination DESTINATION --code
+                              CODE --kind KIND --name NAME --unit UNIT
+                              --expression EXPRESSION --note NOTE
+                              [--check-only]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --path PATH
+  --destination DESTINATION
+  --code CODE
+  --kind KIND
+  --name NAME
+  --unit UNIT
+  --expression EXPRESSION
+  --note NOTE
+  --check-only
+~~~
+
+## gccp quota-move-reconcile
+
+~~~text
+usage: gccp quota-move-reconcile [-h] --state STATE --probe-state
+                                        PROBE_STATE --inspector INSPECTOR
+                                        --command-id COMMAND_ID
+                                        --expected-sha256 EXPECTED_SHA256
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --probe-state PROBE_STATE
+  --inspector INSPECTOR
+  --command-id COMMAND_ID
+  --expected-sha256 EXPECTED_SHA256
 ~~~

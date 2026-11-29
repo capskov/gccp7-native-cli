@@ -25,12 +25,14 @@ def main_material_quantity(quota_quantity, content):
     return (Decimal(quota_quantity) * Decimal(content)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
 
 
-def build_material_bridge(directory, command, meta, profile):
+def build_material_bridge(directory, command, meta, profile, *, operation='material.edit', template='material_edit.h.in'):
     generated = render_transport(TEMPLATES, directory, command, meta['session'], profile,
                                  project_window_prefix(meta['workcopy_path']))
-    generated['operations.h'] = (TEMPLATES / 'material_edit.h.in').read_text(encoding='utf-8')
+    generated['operations.h'] = (TEMPLATES / template).read_text(encoding='utf-8')
     guard = 'QStringList{"insert","material.confirm","note.commit","quantity.commit","name.set","quantity.set","quantity.normal.zero","quantity.normal.one","save"}.contains(op)'
-    generated['bridge.cpp'] = _replace(generated['bridge.cpp'], guard, 'op == "material.edit"')
+    operations = (operation,) if isinstance(operation, str) else operation
+    operation_guard = ' || '.join(f'op == "{name}"' for name in operations)
+    generated['bridge.cpp'] = _replace(generated['bridge.cpp'], guard, operation_guard)
     directory.mkdir(parents=True)
     for filename, source in generated.items():
         (directory / filename).write_text(source, encoding='utf-8', newline='\n')
@@ -41,7 +43,9 @@ def build_material_bridge(directory, command, meta, profile):
 def edit_material(state, runtime_root, request, *, check_only=False):
     command = request['command_id']
     quota_edit = request['field'] == 'quantity'
-    resource_edit = request['field'] == 'resource-content'
+    resource_text_column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'])
+    resource_text = resource_text_column is not None
+    resource_edit = request['field'] == 'resource-content' or resource_text
     concrete_edit = request['field'] == 'concrete-grade'
     section_edit = request['field'] == 'section-name'
     unit_edit = request['field'] == 'unit-name'
@@ -106,12 +110,12 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                         or quota[6] != request['quota_quantity'] or quota[12] != request['quota_note']
                         or quota[2] != request.get('quota_name', quota[2]) or quota[3] != request.get('quota_unit', quota[3])
                         or len(material) != 13 or material[0] != request['material_code']
-                        or material[6] != request['expected'] or material[10] != 'false'):
+                        or material[resource_text_column if resource_text else 6] != request['expected'] or material[10] != 'false'):
                     raise Rejected('RESOURCE_TARGET_MISMATCH', 'Check the selected quota and current resource row')
             material = original.get(path, {}).get('values', [])
             quota = original.get(parent, {}).get('values', [])
             column = {'name': 2, 'quantity': 4, 'content': 5, 'resource-content': 6,
-                      'quota-name': 2, 'quota-note': 12, 'section-name': 2,
+                      'quota-name': 2, 'quota-note': 12, 'section-name': 2, 'resource-specification': 3, 'resource-name': 2,
                       'project-name': 0, 'unit-name': 0, 'concrete-grade': 2}[request['field']]
             if tree_edit:
                 if not request['expected'].strip() or request['expected'] == request['value']:
@@ -120,7 +124,7 @@ def edit_material(state, runtime_root, request, *, check_only=False):
             elif resource_edit:
                 quota = budget['current']['values']
                 material = rows(resources)[path]['values']
-                expected_quantity = Decimal(quota[6]) * Decimal(request['value'])
+                expected_quantity = Decimal(material[7]) if resource_text else Decimal(quota[6]) * Decimal(request['value'])
             elif section_edit:
                 if (len(material) != 13 or material[:3] != ['', '部', request['expected']]
                         or request['value'] == request['expected']):
@@ -141,7 +145,7 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                         or replacement[1] == request['material_code'] or replacement[2] == request['expected']):
                     raise Rejected('CONCRETE_TARGET_MISMATCH', 'Use --check-only with the exact selected quota and candidate material')
             elif quota_text:
-                if (len(material) != 13 or material[1] not in ('定', '换')
+                if (len(material) != 13 or material[1] not in ('定', '换', '补')
                         or material[:4] != [request['quota_code'], material[1],
                         request.get('quota_name'), request.get('quota_unit')]
                         or material[6] != request['quota_quantity'] or material[12] != request['quota_note']
@@ -149,7 +153,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     raise Rejected('QUOTA_TARGET_MISMATCH', 'The quota differs from the reviewed snapshot')
                 expected_quantity = Decimal(material[6])
             elif quota_edit:
-                if (len(material) != 13 or material[:4] != [request['quota_code'], '定',
+                if (len(material) != 13 or material[1] not in ('定', '补')
+                        or material[:4] != [request['quota_code'], material[1],
                         request['quota_name'], request['quota_unit']]
                         or material[4] != request['expected'] or material[12] != request['quota_note']):
                     raise Rejected('QUOTA_TARGET_MISMATCH', 'The quota differs from the reviewed snapshot')
@@ -203,7 +208,9 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 elif resource_edit:
                     actual = rows(table(after, '单位'))[path]['values']
                     current_owner = table(after, '工程量表达式')['current']
-                    identity_matches = (actual[:6] == material[:6] and actual[8] == material[8]
+                    same_resource = ((actual[1:column] + actual[column+1:]) == (material[1:column] + material[column+1:])
+                                     if resource_text else actual[:6] == material[:6] and actual[8] == material[8])
+                    identity_matches = (same_resource
                                         and current_owner['row_path_session_only'] == target['quota_path'])
                     read_quantity = Decimal(actual[7].replace(',', ''))
                     edited_path = target['quota_path']
@@ -225,7 +232,7 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     read_quantity = Decimal(actual[6])
                     edited_path = path
                 if (action.get('business_dispatches') != 1 or action.get('setter_accepted') is not True
-                        or (actual[column] if text_edit or tree_edit else actual[column].replace(',', '')) != request['value']
+                        or (actual[column] if text_edit or tree_edit or resource_text else actual[column].replace(',', '')) != request['value']
                         or read_quantity != expected_quantity
                         or not identity_matches or (not (tree_edit or resource_edit) and actual[7] != material[7])
                         or current.keys() != original.keys()):
@@ -385,7 +392,8 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             request = data['request']
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
             if (evidence['kind'] != 'native_material_edit_preflight' or evidence['session_id'] != ctx.session_id
-                    or request['field'] not in ('content', 'resource-content', 'quota-name', 'quota-note', 'concrete-grade')
+                    or request['field'] not in ('content', 'resource-content', 'resource-name',
+                                                'resource-specification', 'quota-name', 'quota-note', 'concrete-grade')
                     or digest(request) != record['request_digest']):
                 raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The verified original resource intent is required')
             profile = profile_path(ctx.profile_id)
@@ -498,11 +506,19 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             owner = target['quota_path']
             old_resource = rows(table(before, '单位'))[request['path']]['values']
             actual = rows(table(after, '单位'))[request['path']]['values']
+            column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'], 6)
+            if column == 6:
+                matches = (actual[:6] == old_resource[:6] and actual[8] == old_resource[8]
+                           and actual[6].replace(',', '') == request['value']
+                           and Decimal(actual[7].replace(',', '')) ==
+                               Decimal(original[owner]['values'][6]) * Decimal(request['value']))
+            else:
+                matches = (actual[column] == request['value']
+                           and actual[1:column] + actual[column+1:] == old_resource[1:column] + old_resource[column+1:])
             if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
                     or target_budget['current']['row_path_session_only'] != owner
-                    or original.keys() != current.keys() or actual[:6] != old_resource[:6]
-                    or actual[8] != old_resource[8] or actual[6].replace(',', '') != request['value']
-                    or Decimal(actual[7].replace(',', '')) != Decimal(original[owner]['values'][6]) * Decimal(request['value'])):
+                    or target['column'] != column or target['material'] != old_resource
+                    or original.keys() != current.keys() or not matches):
                 raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The resource readback differs')
             for key, row in original.items():
                 old, new = row['values'], current[key]['values']

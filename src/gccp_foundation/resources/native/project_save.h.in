@@ -29,6 +29,7 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     for (auto action : project->findChildren<QAction*>()) collect(action);
     for (auto widget : project->findChildren<QWidget*>())
         for (auto action : widget->actions()) collect(action);
+    out["enabled_save_action_count"] = matches.size();
     if (matches.size() != 1) { error = "save_action_not_unique"; return false; }
     out["save_action_name"] = "ToolbarSave";
     if (op == "save.check") return true;

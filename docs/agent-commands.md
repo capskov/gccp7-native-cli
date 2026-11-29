@@ -19,6 +19,8 @@
 | 调价后刷新绑定 | `gccp bind --refresh-from-inspector ... --accept-price-updates` | 原进程和账本、操作者确认调价、整个项目视图、新保存文件的 SHA-256 | 核对同一预算，接受价格字段变化，保留新观察器 |
 | 删除一条预算行 | `gccp quota-delete` | 精确父项、完整名称、编号、单位和模式 | 分部路径模式还需 `--expected-quantity`，可用 `--expected-note`、`--path` 区分同量行，`--kind` 指定类别，`--navigate-target` 请求原生定位 |
 | 删除空分部 | `gccp section-delete` | 完整分部路径、唯一命令号、目标无子行 | 原生定位并移除空分部，读回层级和其余预算行 |
+| 新建预算分部或空白锚点 | `gccp section-insert` | 一级锚点路径、原名、唯一命令号。可加 `--child` 或 `--quota-anchor` | 实际插入后回读新增行和既有预算。用 `section-rename` 命名 |
+| 跨一级分部移动子目 | `gccp quota-move` | 原路径、编码、类别、原厂名称、单位、表达式、备注、唯一目标分部 | 当前候选先在 GPB7 副本上预检。出现待核命令时按原回执核对剪切、粘贴和总价 |
 | 修改预算分部名称 | `gccp section-rename` | `native-inspect` 回读的分部行路径、原名称、新名称、唯一命令号 | 支持 `--check-only`。正式执行后核对目标名称和整棵预算树，保留待保存状态 |
 | 修改工程名称 | `gccp project-rename` | 当前工程树中的完整原名称、新名称、唯一命令号 | 支持 `--check-only`。正式执行后核对工程树名称和当前预算，使用 `project-save` 保存到原路径 |
 | 修改单位工程名称 | `gccp unit-rename` | 工程树的完整项目名称、当前单位工程名称、新名称、唯一命令号 | 支持 `--check-only`，核对单位工程名称和当前预算 |
@@ -100,3 +102,13 @@ material-edit 接收 --state、--runtime-root、--project-id、--command-id、--
 临时删除预算树中的主材可以传入 `quota-delete --kind 主 --parent-quota <完整父定额名称> --mode temporary`，用读回的删除线、工程量和合价确认结果。
 可加 --check-only 检查目标和可编辑性。一次修改一格，随后读回。改名后先读回主材编码再继续，
 因为广联达可能为独立主材分配新编码。命令不会保存工程。
+
+## 载价补充
+
+房建和京标价协可来自不同月份。分别用 --package 与 --association 指定已解包目录，同月可用 --period。匹配前查规格、报价月、单位及工程税口径。零价以人材机汇总的锁定状态、原价和正用量为准。预算书里的直接补项按完整工作内容另行核价。
+
+助手不可用时，price-apply --native-direct 处理一条审核过的资源。默认仅填零价。换型后已带旧价时，必须提供 expected_current 的旧价、价源和数量。广联达可能将手改价标为“自行询价”，原报价及来源随证据记录保存。批量助手模式仍按原生选中资源、接收报价、应用修改流程执行。
+
+## 定额工料机换料
+
+用 native-inspect 回读完整父定额和工料机行。使用 material-edit 的 --field name、--select-quota、--path 和原资源编码。改规格用 --resource-spec，改品名用 --resource-name。每次写入只改一个字段，先以 --check-only 预检。换算可能生成带 @ 后缀的新资源编码。载价前重新读取人材机汇总，核对新身份、数量及旧价，并按相同税口径选择报价。遇到写入待核时沿用原命令号做 resource-edit-reconcile。

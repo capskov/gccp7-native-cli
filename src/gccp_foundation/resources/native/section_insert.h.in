@@ -1,0 +1,96 @@
+#include <QAction>
+#include <QMetaMethod>
+#include <QSet>
+#include <QMenu>
+#include <QAbstractScrollArea>
+#include <QContextMenuEvent>
+#include <QTimer>
+
+static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &error) {
+    const auto op = req["operation"].toString();
+    if (op == "inspect") return true;
+    auto popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    if ((op != "section.check" && op != "section.insert" && op != "section.menu") ||
+            QApplication::activeModalWidget() || (QApplication::activePopupWidget() && (!popup || op != "section.insert"))) {
+        error = "section_view_not_ready"; return false;
+    }
+    const auto target = req["expected_target"].toObject();
+    auto module = GetModuleHandleW(L"GLDTableView.dll");
+    if (!module) { error = "section_table_module_missing"; return false; }
+    auto modelGetter = reinterpret_cast<QAbstractItemModel* (__fastcall *)(const void*)>(
+        GetProcAddress(module, "?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ"));
+    auto indexGetter = GetProcAddress(module, "?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
+    QWidget *budget = nullptr;
+    QAbstractItemModel *model = nullptr;
+    const void *view = nullptr;
+    int matches = 0;
+    if (modelGetter && indexGetter) for (auto widget : QApplication::allWidgets()) {
+        if (!widget->isVisible() || !widget->inherits("GTPGSPTableView")) continue;
+        auto candidateView = widget->qt_metacast("GlodonAbstractItemView");
+        auto candidateModel = candidateView ? modelGetter(candidateView) : nullptr;
+        if (!candidateModel || candidateModel->columnCount() != 13 ||
+                candidateModel->headerData(4, Qt::Horizontal).toString() != "工程量表达式") continue;
+        budget = widget; model = candidateModel; view = candidateView; ++matches;
+    }
+    if (matches != 1) { error = "section_budget_not_unique"; return false; }
+    QModelIndex row;
+    for (const auto &part : target["path"].toString().split('/', QString::SkipEmptyParts)) {
+        bool ok = false;
+        const int position = part.toInt(&ok);
+        if (!ok || position < 0 || position >= model->rowCount(row)) { error = "section_path_invalid"; return false; }
+        row = model->index(position, 0, row);
+    }
+    if (!row.isValid() || currentIndexEvidence(model, row)["values"] != target["values"]) {
+        error = "section_anchor_changed"; return false;
+    }
+    auto frame = budget->parentWidget();
+    while (frame && !frame->inherits("GBEBQGridFrame")) frame = frame->parentWidget();
+    const bool child = target["child"].toBool();
+    const bool quota = target["quota_anchor"].toBool();
+    const QString name = quota ? "InsertNormItem" : child ? "InsertSubTitle" : "InsertTitle";
+    const QString label = quota ? "插入子目" : child ? "插入子分部" : "插入分部";
+    QSet<QAction*> actions;
+    if (frame) for (auto action : frame->actions())
+        if (action->objectName() == name && action->text() == label
+                && action->thread() == qApp->thread()) actions.insert(action);
+    if (actions.size() != 1) { error = "section_action_not_unique"; return false; }
+    out["action_name"] = name;
+    if (op == "section.check") return true;
+    const auto meta = budget->metaObject();
+    const int nav = meta->indexOfMethod("setCurrentIndex(QModelIndex)");
+    if (nav < 0 || QString(meta->method(nav).enclosingMetaObject()->className()) != "GSPTableView"
+            || (!popup && !meta->method(nav).invoke(budget, Qt::DirectConnection, Q_ARG(QModelIndex, row)))
+            || currentIndexEvidence(model, readPinnedCurrentIndex(view, reinterpret_cast<const void *>(indexGetter)))
+                ["row_path_session_only"] != target["path"]) {
+        error = "section_anchor_selection_failed"; return false;
+    }
+    if (op == "section.menu") {
+        auto area = qobject_cast<QAbstractScrollArea*>(budget);
+        auto tableView = budget->qt_metacast("GLDTableView");
+        auto rect = GetProcAddress(module, "?visualRect@GLDTableView@@UEBA?AVQRect@@AEBVQModelIndex@@@Z");
+        if (!area || !tableView || !rect) { error = "section_menu_viewport_missing"; return false; }
+        QRect (PinnedGlodonViewAbi::*visualRect)(const QModelIndex&) const;
+        static_assert(sizeof(visualRect) == sizeof(rect), "Requires the pinned MSVC x64 member ABI");
+        std::memcpy(&visualRect, &rect, sizeof(visualRect));
+        auto viewport = area->viewport();
+        auto point = (static_cast<const PinnedGlodonViewAbi*>(tableView)->*visualRect)(row).center();
+        if (!viewport || !viewport->rect().contains(point)) { error = "section_menu_cell_not_visible"; return false; }
+        QPointer<QWidget> owner(viewport);
+        QTimer::singleShot(0, viewport, [owner, point]() {
+            if (!owner || QApplication::activePopupWidget() || QApplication::activeModalWidget()) return;
+            QContextMenuEvent menu(QContextMenuEvent::Mouse, point, owner->mapToGlobal(point));
+            QApplication::sendEvent(owner, &menu);
+        });
+        return true;
+    }
+    auto action = *actions.begin();
+    if (!action->isEnabled() || !action->isVisible() || QApplication::activeModalWidget()
+            || !popup || !popup->actions().contains(action)) { error = "section_action_changed"; return false; }
+    static bool dispatched = false;
+    if (dispatched || !prepareStage(req, "section-before-insert", error)) return false;
+    dispatched = true;
+    out["business_dispatches"] = 1;
+    action->trigger();
+    if (QApplication::activePopupWidget() == popup) popup->close();
+    return true;
+}

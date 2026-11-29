@@ -70,7 +70,14 @@ def price_only_budget_delta(previous, current):
     return changes
 
 
-def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *, accept_price_updates=False):
+def budget_rows_sha256(capture):
+    budget = table(capture, '工程量表达式')
+    encoded = json.dumps([budget['headers'], budget['rows']], ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
+def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *,
+                          accept_price_updates=False, reviewed_budget_sha256=None):
     meta = json.loads(row['metadata'])
     if meta.get('dirty') or not meta.get('session'):
         raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'The original verified business job and a clean open session are required')
@@ -99,13 +106,23 @@ def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *, a
                                           table(capture, '工程量表达式'))
         kind = 'user_edited_open_project_baseline_observed'
         evidence.update(user_requested_rebind=True, user_confirmed_current_baseline=True, changed_price_rows=changed)
+    if reviewed_budget_sha256 is not None:
+        actual_digest = budget_rows_sha256(capture)
+        if actual_digest != reviewed_budget_sha256.lower():
+            raise Rejected('REVIEWED_BUDGET_CHANGED', 'Open budget differs from reviewed budget SHA256')
+        kind = 'user_edited_open_project_baseline_observed'
+        evidence.update(user_requested_rebind=True, user_confirmed_current_baseline=True,
+                        reviewed_budget_sha256=actual_digest)
     artifact = store.put_evidence(row['project_id'], session.session_id, kind, evidence)
     manager.rebind_reviewed_open_baseline(session, sha256, artifact)
     return evidence.get('changed_price_rows')
 
 
 def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_inspector=None,
-              accept_price_updates=False, price_summary=False):
+              accept_price_updates=False, price_summary=False, reviewed_budget_sha256=None):
+    if reviewed_budget_sha256 is not None and (refresh_from_inspector is None or accept_price_updates
+            or not re.fullmatch(r'[0-9a-fA-F]{64}', reviewed_budget_sha256)):
+        raise Rejected('REVIEWED_BUDGET_INVALID', 'Use --reviewed-budget-sha256 with --refresh-from-inspector alone')
     if accept_price_updates and refresh_from_inspector is None:
         raise Rejected('PRICE_BASELINE_INSPECTOR_REQUIRED', 'Provide the original inspector to review changed prices')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256):
@@ -137,7 +154,8 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_in
             if refresh_from_inspector is not None:
                 changed_price_rows = refresh_open_identity(store, manager, row, workcopy, expected_sha256,
                                                            refresh_from_inspector,
-                                                           accept_price_updates=accept_price_updates)
+                                                           accept_price_updates=accept_price_updates,
+                                                           reviewed_budget_sha256=reviewed_budget_sha256)
             ctx = manager.bind(project_id, time.monotonic()+8, Cancellation())
             metadata = manager.validate_session(ctx)
             if metadata.get('dirty') or file_sha256(workcopy) != expected_sha256:

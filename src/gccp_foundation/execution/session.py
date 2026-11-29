@@ -112,7 +112,7 @@ class SessionManager:
                 business_ready=False, session=None, dirty=False))
         return project_id
 
-    def inspect_saved_open_identity(self, session, expected_saved_sha256, *, allow_disabled_window=False):
+    def inspect_saved_open_identity(self, session, expected_saved_sha256, *, allow_disabled_window=False, reviewed_pending_intent=None):
         """Read-only inspect a saved replacement while a verified helper marker remains.
 
         Does not change ownership, binding or dirty/pending state and grants no dispatch.
@@ -125,7 +125,9 @@ class SessionManager:
         metadata = loads(row['metadata'])
         if (metadata.get('session') != asdict(session) or not metadata.get('owned_workcopy')
                 or metadata.get('provenance') != 'explicit_user_selected_open_workcopy'
-                or not metadata.get('keep_open') or self.ledger.load_pending(session.project_id)):
+                or not metadata.get('keep_open')
+                or any(item['intent_id'] != reviewed_pending_intent
+                       for item in self.ledger.load_pending(session.project_id))):
             raise error('PENDING_ACTION', 'Only an already reconciled open project can be inspected')
         path = Path(metadata['workcopy_path'])
         windows = [w for w in self.desktop.windows()
@@ -223,6 +225,10 @@ class SessionManager:
                 'native_quota_clone_readback_verified_not_saved': 'native_quota_clone_readback',
                 'native_quota_clone_partial_readback_verified_not_saved': 'native_quota_clone_readback',
                 'native_quota_material_name_readback_verified_not_saved': 'native_quota_material_name_readback',
+                'native_quota_move_verified_not_saved': 'native_quota_move_readback',
+                'native_quota_move_cut_only_reopened': 'native_quota_move_cut_reopened',
+                'native_section_insert_verified_not_saved': 'native_section_insert_readback',
+                'native_section_rename_verified_not_saved': 'native_material_edit_readback',
                 'native_material_edit_verified_not_saved': 'native_material_edit_readback',
                 'native_quota_quantity_verified_not_saved': 'native_material_edit_readback',
                 'native_project_save_verified': 'native_project_save_readback',

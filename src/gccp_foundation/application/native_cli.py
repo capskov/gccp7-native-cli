@@ -359,10 +359,29 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
             raise Rejected('EVIDENCE_INCOMPLETE', 'Original job must still own the project without a pending Save')
         session = SessionContext(**json.loads(project['metadata'])['session'])
         manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile_path(session.profile_id)))
-        meta = manager.validate_session(session)
         action = store.db.execute("SELECT * FROM actions WHERE job_id=? AND action_id='quantity'", (job['job_id'],)).fetchone()
         pending = store.load_pending(project_id)
         intent = action['intent_id']
+        replacement = None
+        try:
+            meta = manager.validate_session(session)
+        except FoundationError as exc:
+            if exc.detail.code != 'WORKCOPY_FILE_REPLACED':
+                raise
+            from .native_worker_support import file_sha256
+            from zipfile import ZipFile
+
+            meta = json.loads(project['metadata'])
+            workcopy = Path(meta['workcopy_path'])
+            if reviewed_expression is None or not intent:
+                raise
+            saved_sha = file_sha256(workcopy)
+            replacement = manager.inspect_saved_open_identity(session, saved_sha, reviewed_pending_intent=intent)
+            if replacement['file_id'] == project['file_id']:
+                raise
+            with ZipFile(workcopy) as archive:
+                if archive.testzip() is not None:
+                    raise Rejected('PROJECT_CRC_INVALID', 'The replacement archive failed CRC verification')
         if (store.action_state(job['job_id'], 'insert') != 'readback_verified'
                 or action['state'] not in ('intent_durable', 'needs_reconciliation', 'readback_verified')
                 or any(row['intent_id'] != intent for row in pending)
@@ -405,6 +424,8 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
             raise Rejected('NATIVE_READBACK_CHANGED', 'Fresh budget differs from the original post-write observation')
         previous, current = rows(table(before['data']['capture'], '工程量表达式')), rows(budget)
         quota = current[path]['values']
+        parent, slot = path.rsplit('/', 1)
+        blank = f'{parent}/{int(slot)+1}'
         if reviewed_expression is not None:
             from decimal import Decimal, ROUND_HALF_UP
 
@@ -414,7 +435,8 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
                     or observed['receipt'].get('created_filetime') != session.created_filetime
                     or reparsed[4] != request['quantity']
                     or Decimal(reparsed[6]) != Decimal(displayed_quantity(expected['unit'], request['quantity']))
-                    or set(current) != set(observed_rows)
+                    or set(observed_rows) - set(current)
+                    or set(current) - set(observed_rows) not in (set(), {blank})
                     or Decimal(quota[8]) != (Decimal(quota[6]) * Decimal(quota[7])).quantize(Decimal('0.01'), ROUND_HALF_UP)):
                 raise Rejected('NATIVE_READBACK_CHANGED', 'Original dispatch or corrected amount could not be verified')
             for row_path, old in observed_rows.items():
@@ -430,8 +452,6 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
                 or quota[:2] != [expected['code'], '定'] or quota[3:5] != [expected['unit'], expression]
                 or quota[6] != display or original_quota[6] != '0'):
             raise Rejected('NATIVE_READBACK_CHANGED', 'The exact inserted item and quantity expression must match')
-        parent, slot = path.rsplit('/', 1)
-        blank = f'{parent}/{int(slot)+1}'
         if (set(previous) - set(current) or set(current) - set(previous) != {blank}
                 or not is_blank_quota(current[blank]['values'])):
             raise Rejected('NATIVE_READBACK_CHANGED', 'Unexpected budget rows changed')
@@ -440,6 +460,9 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
             if any(a != b and col not in allowed
                    for col, (a, b) in enumerate(zip(old['values'], current[row_path]['values'], strict=True))):
                 raise Rejected('NATIVE_READBACK_CHANGED', 'A non-target budget field changed')
+        if replacement is not None and manager.inspect_saved_open_identity(
+                session, replacement['sha256'], reviewed_pending_intent=intent) != replacement:
+            raise Rejected('WORKCOPY_FILE_REPLACED', 'Replacement changed during reviewed readback')
         if pending:
             ref = store.put_evidence(project_id, session.session_id, 'native_rounded_quantity_readback',
                                      dict(capture=capture, target_path=path, quantity=expression, display=display))
@@ -519,6 +542,71 @@ def reconcile_inspection_timeout(store, worker, request, original, result, inspe
         return final
 
 
+def reconcile_query_open_timeout(store, worker, request, original, inspector):
+    from .native_worker_support import execution_lock, table
+
+    config, observer = runtime_config(inspector) if inspector else ({}, None)
+    if config.get('runtime_kind') != 'inspector' or observer == worker:
+        raise Rejected('INSPECTOR_REQUIRED', 'Provide the independent bound read-only inspector')
+    project_id, command_id = request['project_id'], request['command_id']
+    project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
+    with execution_lock(store.root, project['file_id']):
+        meta = json.loads(project['metadata'])
+        session = meta['session']
+        result = json.loads((worker.parent/'command-result.json').read_text(encoding='utf-8'))
+        job = store.job(result['job_id'])
+        if (result.get('command_id') != command_id or result.get('error_type') != 'TimeoutError'
+                or result.get('status') != 'stopped_no_replay' or result.get('save_dispatches') != 0
+                or job['job_key'] != command_id or job['project_id'] != project_id
+                or project['owner'] != job['job_id'] or meta.get('dirty')
+                or store.load_pending(project_id) or NativeSaveAttempts(store).active(project_id)
+                or any(store.action_state(job['job_id'], action) != 'planned' for action in ('insert', 'quantity'))):
+            raise Rejected('BUSINESS_RECEIPT_MISMATCH', 'Expected an original stopped job before any business dispatch')
+        ipc = worker.parent/'ipc'
+        records = [Path(p).resolve(strict=True) for p in result['ipc_records']]
+        intents = [p.with_name(p.name.replace('.result.json', '.intent.json')) for p in records]
+        if (len(records) != 3 or any(p.parent != ipc for p in records)
+                or set(ipc.glob('*.result.json')) != set(records) or set(ipc.glob('*.intent.json')) != set(intents)):
+            raise Rejected('EVIDENCE_INCOMPLETE', 'Expected exactly inspect, prepare and open IPC records')
+        captures = []
+        for operation, path, intent_path in zip(('inspect', 'prepare', 'open'), records, intents):
+            record = json.loads(path.read_text(encoding='utf-8'))
+            intent = json.loads(intent_path.read_text(encoding='utf-8'))
+            native = record['request']
+            if (native != intent.get('request') or record.get('operation') != operation
+                    or native.get('operation') != operation or record.get('replay_allowed') is not False
+                    or native.get('pid') != session['pid'] or native.get('created_filetime') != session['created_filetime']
+                    or native.get('command_id') != command_id):
+                raise Rejected('EVIDENCE_INCOMPLETE', 'IPC context differs from the original bound command')
+            if operation != 'open':
+                captures.append(record['receipt'])
+            elif ('receipt' in record or not record.get('error') or native['expires_ms'] >= int(time.time()*1000)):
+                raise Rejected('EVIDENCE_INCOMPLETE', 'Expected an expired query-open request with a transport error')
+        checked = subprocess.run([sys.executable, '-X', 'utf8', str(observer), '--inspect'], capture_output=True,
+                                 text=True, encoding='utf-8', timeout=50, check=True)
+        captures.append(json.loads(checked.stdout))
+        baseline = table(captures[0], '工程量表达式')['rows']
+        if (any(c.get('status') != 'observed' or c.get('callback_on_app_thread') is not True
+                or c.get('business_dispatches') != 0 or c.get('pid') != session['pid']
+                or c.get('created_filetime') != session['created_filetime'] for c in captures)
+                or table(captures[-1], '工程量表达式')['rows'] != baseline):
+            raise Rejected('NATIVE_READBACK_CHANGED', 'Original and current complete budgets must agree')
+        if any(t['headers'] == ['编码', '名称', '单位', '单价', '专业'] for t in captures[-1]['tables']):
+            raise Rejected('QUERY_CONTEXT_CHANGED', 'Close the original query panel before reconciliation')
+        proof = store.put_evidence(project_id, session['session_id'], 'native_query_open_timeout_readback',
+                                   dict(capture=captures[-1], records=result['ipc_records']))
+        final = {**result, 'status': 'native_query_open_timeout_no_dispatch', 'evidence_id': proof,
+                 'readonly_reconciled': True, 'business_dispatches': 0, 'new_business_dispatches': 0}
+        store.cancel(job['job_id'])
+        with store._transaction():
+            current = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
+            if dict(current) != dict(original):
+                raise Rejected('COMMAND_CHANGED', 'Command state changed during readback')
+            store.db.execute("UPDATE native_cli_commands SET phase='no_dispatch_verified',result=? WHERE command_id=?",
+                             (encoded(final), command_id))
+        return final
+
+
 def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, reviewed_expression=None):
     """Read-only native verification of an unknown outer dispatch, never run the worker business path."""
     config, worker = runtime_config(runtime_path)
@@ -560,6 +648,13 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
                 and result.get('save_dispatches') == 0
                 and result.get('error') == 'Native request blocked: normal_up_context_guard'):
             return reconcile_rounded_quantity(store, worker, config, request, result)
+        if config.get('selected_anchor_contract') == 1 and inspector is not None:
+            stopped_path = worker.parent/'command-result.json'
+            if stopped_path.is_file():
+                stopped = json.loads(stopped_path.read_text(encoding='utf-8'))
+                if (stopped.get('error_type') == 'TimeoutError' and stopped.get('job_id')
+                        and len(stopped.get('ipc_records', [])) == 3):
+                    return reconcile_query_open_timeout(store, worker, request, original, inspector)
         if (result.get('status') != 'native_insert_quantity_saved_readback_verified'
                 or result.get('command_id') != config.get('native_command_id', request['command_id'])):
             raise Rejected('EVIDENCE_INCOMPLETE', 'No complete saved native worker receipt; keep unknown')
@@ -646,6 +741,8 @@ def main(argv=None):
     binding.add_argument('--expected-sha256', required=True)
     binding.add_argument('--refresh-from-inspector', type=Path,
                          help='Refresh the same open project after a disk replacement with unchanged verified budget')
+    binding.add_argument('--reviewed-budget-sha256',
+                         help='Explicit digest of the reviewed live budget headers and rows')
     binding.add_argument('--accept-price-updates', action='store_true',
                          help='With --refresh-from-inspector, accept operator-confirmed price-only changes')
     cat = sub.add_parser('catalog')
@@ -704,6 +801,8 @@ def main(argv=None):
     price_apply = sub.add_parser('price-apply', help='Apply reviewed prices to exact unlocked zero-price resource rows')
     price_apply.add_argument('--command-id', required=True)
     price_apply.add_argument('--request', required=True, type=Path)
+    price_apply.add_argument('--native-direct', action='store_true',
+                             help='Set one reviewed market price through the native model')
     price_apply.add_argument('--assistant-root', type=Path, help='Existing Guangcai quotation adapter checkout')
     price_action = price_apply.add_mutually_exclusive_group()
     price_action.add_argument('--check-only', action='store_true')
@@ -790,6 +889,8 @@ def main(argv=None):
     material.add_argument('--field', required=True, choices=('name', 'content', 'quota-name', 'quota-note', 'concrete-grade'))
     material.add_argument('--quota-name', help='Also match the full parent quota name')
     material.add_argument('--quota-unit', help='Also match the parent quota unit')
+    material.add_argument('--resource-name', action='store_true', help='Edit the name of one exact quota resource')
+    material.add_argument('--resource-spec', action='store_true', help='Edit the specification of one exact resource under the selected quota')
     material.add_argument('--resource-content', action='store_true',
                           help='Edit the selected quota resource table, using its resource row path')
     material.add_argument('--select-quota', help='Select this verified parent quota path before a resource edit')
@@ -808,6 +909,28 @@ def main(argv=None):
     cancel_quantity = sub.add_parser('quota-quantity-cancel', help='Cancel a pending quantity detail warning')
     cancel_quantity.add_argument('--state', required=True, type=Path)
     cancel_quantity.add_argument('--command-id', required=True)
+    move_recovery = sub.add_parser('quota-move-reconcile',
+                                   help='Read back a restarted project after a verified cut without paste')
+    for name in ('state', 'probe-state', 'inspector'):
+        move_recovery.add_argument('--' + name, required=True, type=Path)
+    for name in ('command-id', 'expected-sha256'):
+        move_recovery.add_argument('--' + name, required=True)
+    move_quota = sub.add_parser('quota-move', help='Move one verified quota to a different top-level section')
+    for name in ('state', 'runtime-root'):
+        move_quota.add_argument('--' + name, required=True, type=Path)
+    for name in ('project-id', 'command-id', 'path', 'destination', 'code', 'kind', 'name', 'unit', 'expression', 'note'):
+        move_quota.add_argument('--' + name, required=True)
+    move_quota.add_argument('--check-only', action='store_true')
+    insert_section = sub.add_parser('section-insert', help='Insert one verified blank budget section')
+    for name in ('state', 'runtime-root'):
+        insert_section.add_argument('--' + name, required=True, type=Path)
+    for name in ('project-id', 'command-id', 'path', 'expected'):
+        insert_section.add_argument('--' + name, required=True)
+    insertion_mode = insert_section.add_mutually_exclusive_group()
+    insertion_mode.add_argument('--quota-anchor', action='store_true', help='Insert a blank quota into an empty section')
+    insertion_mode.add_argument('--child', action='store_true', help='Insert beneath the reviewed section')
+    insert_section.add_argument('--wrap-existing', action='store_true', help='Authorize wrapping direct quotas when creating the first child')
+    insert_section.add_argument('--check-only', action='store_true')
     rename_section = sub.add_parser('section-rename', help='Rename one verified budget section')
     for flag in ('state', 'runtime-root'):
         rename_section.add_argument('--' + flag, required=True, type=Path)
@@ -898,7 +1021,8 @@ def main(argv=None):
             from .native_bootstrap import bind_open
             data = bind_open(args.state, args.runtime_root, args.workcopy, args.expected_sha256,
                              refresh_from_inspector=args.refresh_from_inspector,
-                             accept_price_updates=args.accept_price_updates, price_summary=args.price_summary)
+                             accept_price_updates=args.accept_price_updates, price_summary=args.price_summary,
+                             reviewed_budget_sha256=args.reviewed_budget_sha256)
         elif args.command == 'catalog' and args.operation == 'apply-review':
             from .catalog_review import apply_review
             data = apply_review(args.db, args.review)
@@ -1008,8 +1132,13 @@ def main(argv=None):
                 request['field'] = 'resource-content'
                 if args.select_quota is not None:
                     request['select_quota'] = args.select_quota
+            elif args.resource_spec or args.resource_name:
+                if args.field != 'name' or not args.select_quota or (args.resource_spec and args.resource_name):
+                    raise Rejected('RESOURCE_FIELD_INVALID', 'Choose one resource name or spec edit with --select-quota')
+                request.update(field='resource-specification' if args.resource_spec else 'resource-name',
+                               select_quota=args.select_quota)
             elif args.select_quota is not None:
-                raise Rejected('RESOURCE_FIELD_INVALID', '--select-quota requires --resource-content')
+                raise Rejected('RESOURCE_FIELD_INVALID', '--select-quota requires --resource-content or --resource-spec')
             data = edit_material(args.state, args.runtime_root, request, check_only=args.check_only)
         elif args.command == 'quota-quantity':
             from .native_material_edit import edit_material
@@ -1022,6 +1151,19 @@ def main(argv=None):
         elif args.command == 'quota-quantity-cancel':
             from .native_material_edit import cancel_pending_quantity_edit
             data = cancel_pending_quantity_edit(args.state, args.command_id)
+        elif args.command == 'quota-move-reconcile':
+            from .native_quota_move import reconcile_restarted_move
+            data = reconcile_restarted_move(args.state, args.command_id, args.probe_state,
+                                            args.inspector, args.expected_sha256)
+        elif args.command == 'quota-move':
+            from .native_quota_move import move_quota
+            request = {key: getattr(args, key) for key in ('project_id', 'command_id', 'path', 'destination')}
+            request['row'] = [args.code, args.kind, args.name, args.unit, args.expression, args.note]
+            data = move_quota(args.state, args.runtime_root, request, check_only=args.check_only)
+        elif args.command == 'section-insert':
+            from .native_section_insert import insert_section
+            request = {key: getattr(args, key) for key in ('project_id', 'command_id', 'path', 'expected', 'child', 'quota_anchor', 'wrap_existing')}
+            data = insert_section(args.state, args.runtime_root, request, check_only=args.check_only)
         elif args.command in ('section-rename', 'project-rename', 'unit-rename'):
             from .native_material_edit import edit_material
             request = {key: getattr(args, key) for key in (
@@ -1150,7 +1292,7 @@ def main(argv=None):
                 if args.select_only and len(items) != 1:
                     raise Rejected('PRICE_SELECTION_INVALID', 'Select exactly one resource')
                 data = price_command(args.state, args.runtime_root, args.project_id, operation='apply',
-                                     command_id=args.command_id, items=items, assistant_root=args.assistant_root,
+                                     command_id=args.command_id, items=items, assistant_root=args.assistant_root, native_direct=args.native_direct,
                                      check_only='select' if args.select_only else args.check_only)
         elif args.command == 'native-inspect':
             _, worker = runtime_config(args.runtime)

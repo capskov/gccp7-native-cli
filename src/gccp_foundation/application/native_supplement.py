@@ -64,12 +64,15 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
             if (snapshot['pid'] != ctx.pid or snapshot['created_filetime'] != ctx.created_filetime
                     or not snapshot['callback_on_app_thread']):
                 raise Rejected('SUPPLEMENT_SESSION_CHANGED', 'The original application session is required')
+            def eligible_anchor(values):
+                return (values[1] in ('定', '换', '补') and bool(values[0])
+                        or values[:5] == ['', '定', '', '', ''] and values[6:9] == ['0', '0', '0'])
+
             if (not current.get('verified') or anchor.rsplit('/', 1)[0] != parent
-                    or current['values'][1] not in ('定', '换', '补')
-                    or not current['values'][0]):
+                    or not eligible_anchor(current['values'])):
                 anchors = [row for row in budget['rows']
                            if row['row_path_session_only'].rsplit('/', 1)[0] == parent
-                           and row['values'][1] in ('定', '换', '补') and row['values'][0]]
+                           and eligible_anchor(row['values'])]
                 if not request.get('navigate_anchor') or not anchors:
                     raise Rejected('SUPPLEMENT_SECTION_NOT_SELECTED', 'Select a direct quota in the requested section')
                 current = anchors[-1]

@@ -32,7 +32,7 @@ def assistant_link(assistant_root, ctx):
         from gccp_material_price_assistant.gccp_link import GccpLink
         link = GccpLink()
         try:
-            link.connect()
+            link.connect(pid=ctx.pid)
         except ImportError as exc:
             raise ValueError('Install the assistant extra: gccp7-native-cli[assistant]') from exc
     else:
@@ -117,7 +117,6 @@ def matches_current_price(item, row):
     if expected is None:
         return Decimal(row[6]) == 0
     return (set(expected) == {'price', 'source', 'quantity'}
-            and bool(expected['source'])
             and Decimal(row[6]) == Decimal(str(expected['price']))
             and row[8] == expected['source'] and row[5] == str(expected['quantity']))
 
@@ -127,7 +126,7 @@ def build_price_bridge(directory, command, meta, profile):
                              project_window_prefix(meta['workcopy_path']))
     files['operations.h'] = (TEMPLATES / 'price_edit.h.in').read_text(encoding='utf-8')
     guard = 'QStringList{"insert","material.confirm","note.commit","quantity.commit","name.set","quantity.set","quantity.normal.zero","quantity.normal.one","save"}.contains(op)'
-    files['bridge.cpp'] = _replace(files['bridge.cpp'], guard, 'op == "price.confirm"')
+    files['bridge.cpp'] = _replace(files['bridge.cpp'], guard, 'op == "price.confirm" || op == "price.direct"')
     directory.mkdir(parents=True)
     for name, content in files.items():
         (directory / name).write_text(content, encoding='utf-8', newline='\n')
@@ -200,8 +199,10 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
 
 
 def price_command(state, runtime_root, project_id, *, operation, command_id=None, items=(), check_only=False,
-                  assistant_root=None):
+                  assistant_root=None, native_direct=False):
     reviewed = [reviewed_price(item) for item in items]
+    if native_direct and len(reviewed) != 1:
+        raise Rejected('DIRECT_PRICE_SCOPE', 'Use one reviewed resource for native direct pricing')
     if operation == 'apply':
         if not command_id or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,92}', command_id):
             raise Rejected('IDENTIFIER_INVALID', 'Provide a bounded price batch command ID')
@@ -299,6 +300,18 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
             try:
                 changes = {}
                 quotes = {key: item['quote'] for key, (item, _, _) in targets.items()}
+                if native_direct:
+                    identity, (item, price, source) = next(iter(targets.items()))
+                    target = dict(row=baseline[identity], price=price, source=source, replace='expected_current' in item)
+                    dispatch = bridge.call('price.direct', intent, expected_target=target)
+                    current = bridge.call('inspect')
+                    actual_source = dispatch.get('source_readback')
+                    if actual_source not in (source, '自行询价') or dispatch.get('business_dispatches') != 1:
+                        raise ValueError('Direct price dispatch or native source readback differs')
+                    result['quote_source_retained_in_evidence'] = True
+                    changes = {identity: (price, actual_source)}
+                    observed = verify_price_batch(baseline, indexed_summary(current), changes, quote_metadata=quotes)
+                    return record_price_batch(store, project_id, ctx, result, current, observed, changes, dispatch, quotes)
                 with assistant_link(assistant_root, ctx) as link:
                     for identity, (item, price, source) in targets.items():
                         send_assistant_quote(link, bridge, baseline[identity], source, item)
@@ -426,6 +439,18 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                 if refresh_view and not bridge.call('price.controls').get('modal'):
                     remaining = [key for key in changes if snapshot.get(key) == baseline[key]]
                 completed = {key: value for key, value in changes.items() if key not in remaining}
+                if result.get('error') in ('Native request blocked: direct_price_setter_rejected',
+                                           'Native request blocked: direct_price_index_changed'):
+                    direct = [json.loads(Path(record).read_text(encoding='utf-8'))
+                              for record in result.get('ipc_records', [])]
+                    direct = [record for record in direct if record.get('operation') == 'price.direct']
+                    if len(direct) != 1 or direct[0].get('receipt', {}).get('business_dispatches') != 1:
+                        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original direct setter dispatch required')
+                    for key, (price, source) in list(completed.items()):
+                        row = snapshot.get(key)
+                        if row and Decimal(row[6]) == Decimal(price) and row[8] == '自行询价':
+                            completed[key] = price, row[8]
+                    result['quote_source_retained_in_evidence'] = True
                 observed = verify_price_batch(baseline, snapshot, completed, quote_metadata=quotes)
                 result['remaining_targets'] = remaining
                 return record_price_batch(store, ctx.project_id, ctx, result, active, observed, completed, None, quotes)

@@ -54,7 +54,8 @@ def lookup(state, runtime_root, project_id, code, *, search=None, query_action=N
             meta = json.loads(row['metadata'])
             if (not meta.get('session') or meta.get('dirty') or store.load_pending(project_id)
                     or NativeSaveAttempts(store).active(project_id)
-                    or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'", (project_id,)).fetchone()):
+                    or (not query_action and store.db.execute(
+                        "SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'", (project_id,)).fetchone())):
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'A clean current project is required for candidate lookup')
             ctx = SessionContext(**meta['session'])
             profile = profile_path(ctx.profile_id)

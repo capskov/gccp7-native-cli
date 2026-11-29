@@ -111,7 +111,8 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     }
     if (count != 1) { error = "budget_not_unique"; return false; }
     const int col = target["column"].toInt(-1);
-    if (col == 6) {
+    const bool resourceEdit = col == 6 || ((col == 2 || col == 3) && target.contains("quota_path"));
+    if (resourceEdit) {
         auto getter = GetProcAddress(module, "?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
         if (resourceCount != 1 || !getter) { error = "resource_model_not_unique"; return false; }
         auto owner = currentIndexEvidence(model, readPinnedCurrentIndex(budgetView, reinterpret_cast<const void*>(getter)));
@@ -149,8 +150,8 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         resourceTabs->setCurrentIndex(0);
         return true;
     }
-    if (!row.isValid() || (col != 6 && !row.parent().isValid())) { error = "invalid_material_row"; return false; }
-    if (col != 2 && col != 4 && col != 5 && col != 6 && col != 12) { error = "invalid_edit_column"; return false; }
+    if (!row.isValid() || (!resourceEdit && !row.parent().isValid())) { error = "invalid_material_row"; return false; }
+    if (col != 2 && col != 4 && col != 5 && col != 6 && col != 12 && !resourceEdit) { error = "invalid_edit_column"; return false; }
     if (target.contains("concrete_grade")) {
         auto currentGetter = GetProcAddress(module, "?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
         const auto current = currentGetter
@@ -198,8 +199,9 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     if (col == 2 && expectedKind == "部") editKind = "部";
     if (col == 4 || col == 12 || (col == 2 && expectedKind == "定")) editKind = "定";
     if ((col == 2 || col == 12) && expectedKind == "换") editKind = "换";
+    if ((col == 2 || col == 4 || col == 12) && expectedKind == "补") editKind = "补";
     if (currentIndexEvidence(model, row)["values"] != target["material"]
-            || (col != 6 && (currentIndexEvidence(model, row.parent())["values"] != target["quota"]
+            || (!resourceEdit && (currentIndexEvidence(model, row.parent())["values"] != target["quota"]
             || row.sibling(row.row(), 1).data().toString() != editKind))) {
         error = "edit_identity_changed"; return false;
     }

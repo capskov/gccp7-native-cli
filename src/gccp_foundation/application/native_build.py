@@ -16,7 +16,19 @@ PROFILE_ID = 'gccp7-bj2025-local-session'
 def profile_path(profile_id=PROFILE_ID):
     if profile_id != PROFILE_ID:
         raise Rejected('PROFILE_UNSUPPORTED', 'This release supports only the bundled reviewed GCCP7 profile')
-    return RESOURCES / 'profiles' / (profile_id + '.json')
+    from gccp_foundation.domain.errors import FoundationError
+    from gccp_foundation.execution.profiles import RuntimeProfile
+
+    folder = RESOURCES / 'profiles'
+    primary = folder / (profile_id + '.json')
+    for candidate in (primary, folder / (profile_id + '-build548.json')):
+        try:
+            RuntimeProfile.load(candidate).verify()
+        except FoundationError:
+            continue
+        return candidate
+    # Preserve the standard path and component-specific diagnostic on an unsupported build.
+    return primary
 
 
 def toolchain():

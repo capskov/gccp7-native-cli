@@ -1,0 +1,124 @@
+#include <QAction>
+#include <QContextMenuEvent>
+#include <QAbstractScrollArea>
+#include <QMetaMethod>
+#include <QMenu>
+#include <QTimer>
+#pragma comment(lib, "User32.lib")
+
+static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &error) {
+    const auto op = req["operation"].toString();
+    if (op == "inspect") return true;
+    auto popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    if (QApplication::activeModalWidget() || (QApplication::activePopupWidget() && (!popup || op != "move.paste"))) {
+        error = "move_context_not_ready"; return false;
+    }
+    auto module = GetModuleHandleW(L"GLDTableView.dll");
+    if (!module) { error = "move_module_missing"; return false; }
+    auto getModel = reinterpret_cast<QAbstractItemModel* (__fastcall *)(const void*)>(
+        GetProcAddress(module, "?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ"));
+    auto getSelection = reinterpret_cast<QItemSelectionModel* (__fastcall *)(const void*)>(
+        GetProcAddress(module, "?selectionModel@GlodonAbstractItemView@@QEBAPEAVGLDItemSelectionModel@@XZ"));
+    auto getCurrent = GetProcAddress(module, "?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
+    QWidget *budget = nullptr;
+    QAbstractItemModel *model = nullptr;
+    int models = 0;
+    if (getModel && getSelection && getCurrent) for (auto w : QApplication::allWidgets()) {
+        if (!w->isVisible() || !w->inherits("GTPGSPTableView")) continue;
+        auto view = w->qt_metacast("GlodonAbstractItemView");
+        auto m = view ? getModel(view) : nullptr;
+        if (!m || m->thread() != qApp->thread() || m->columnCount() != 13 ||
+                m->headerData(4, Qt::Horizontal).toString() != "工程量表达式") continue;
+        budget = w; model = m; ++models;
+    }
+    if (models != 1) { error = "move_budget_not_unique"; return false; }
+    auto frame = budget->parentWidget();
+    while (frame && !frame->inherits("GBEBQGridFrame")) frame = frame->parentWidget();
+    QList<QAction*> cuts, pastes;
+    if (frame) for (auto action : frame->actions()) {
+        if (action->thread() != qApp->thread()) continue;
+        if (action->objectName() == "Cut" && action->text() == "剪切") cuts.append(action);
+        if (action->objectName() == "Paste" && action->text() == "粘贴") pastes.append(action);
+    }
+    out["cut_action_count"] = cuts.size();
+    out["paste_action_count"] = pastes.size();
+    if (cuts.size() != 1 || pastes.size() != 1) { error = "move_actions_not_unique"; return false; }
+
+    const auto target = req["expected_target"].toObject();
+    QModelIndex row;
+    for (const auto &part : target["path"].toString().split('/', QString::SkipEmptyParts)) {
+        bool ok = false;
+        const int pos = part.toInt(&ok);
+        if (!ok || pos < 0 || pos >= model->rowCount(row)) { error = "move_path_invalid"; return false; }
+        row = model->index(pos, 0, row);
+    }
+    if (!row.isValid() || currentIndexEvidence(model, row)["values"] != target["values"]) {
+        error = "move_identity_changed"; return false;
+    }
+    if (op == "move.check") return true;
+    if (op != "move.cut" && op != "move.paste" && op != "move.menu") { error = "operation_not_allowed"; return false; }
+    auto view = budget->qt_metacast("GlodonAbstractItemView");
+    auto selection = getSelection(view);
+    const auto meta = budget->metaObject();
+    const int nav = meta->indexOfMethod("setCurrentIndex(QModelIndex)");
+    if (!selection || selection->model() != model || nav < 0 ||
+            QString(meta->method(nav).enclosingMetaObject()->className()) != "GSPTableView" ||
+            (!popup && !meta->method(nav).invoke(budget, Qt::DirectConnection, Q_ARG(QModelIndex, row))) ||
+            currentIndexEvidence(model, readPinnedCurrentIndex(view, reinterpret_cast<const void*>(getCurrent)))
+                ["row_path_session_only"] != target["path"]) {
+        error = "move_selection_not_verified"; return false;
+    }
+    if (!popup) {
+        budget->setFocus(Qt::OtherFocusReason);
+        selection->select(row, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
+    if (selection->selectedRows() != QModelIndexList{row}) {
+        error = "move_selection_not_exclusive"; return false;
+    }
+    static DWORD cutClipboard = 0;
+    static bool cutDispatched = false, pasteDispatched = false;
+    if (op == "move.menu") {
+        if (!cutDispatched || pasteDispatched || GetClipboardSequenceNumber() != cutClipboard) {
+            error = "move_menu_clipboard_changed"; return false;
+        }
+        auto area = qobject_cast<QAbstractScrollArea*>(budget);
+        auto tableView = budget->qt_metacast("GLDTableView");
+        auto rect = GetProcAddress(module, "?visualRect@GLDTableView@@UEBA?AVQRect@@AEBVQModelIndex@@@Z");
+        if (!area || !tableView || !rect) { error = "move_menu_viewport_missing"; return false; }
+        QRect (PinnedGlodonViewAbi::*visualRect)(const QModelIndex&) const;
+        static_assert(sizeof(visualRect) == sizeof(rect), "Requires the pinned MSVC x64 member ABI");
+        std::memcpy(&visualRect, &rect, sizeof(visualRect));
+        auto viewport = area->viewport();
+        auto point = (static_cast<const PinnedGlodonViewAbi*>(tableView)->*visualRect)(row).center();
+        if (!viewport || !viewport->rect().contains(point)) { error = "move_menu_cell_not_visible"; return false; }
+        QPointer<QWidget> owner(viewport);
+        QTimer::singleShot(0, viewport, [owner, point]() {
+            if (!owner || QApplication::activePopupWidget() || QApplication::activeModalWidget()) return;
+            QContextMenuEvent menu(QContextMenuEvent::Mouse, point, owner->mapToGlobal(point));
+            QApplication::sendEvent(owner, &menu);
+        });
+        out["menu_queued"] = true;
+        return true;
+    }
+    const bool cutting = op == "move.cut";
+    auto action = cutting ? cuts[0] : pastes[0];
+    out["action_enabled"] = action->isEnabled();
+    out["clipboard_sequence_matches"] = GetClipboardSequenceNumber() == cutClipboard;
+    if ((popup && !popup->actions().contains(action)) || !action->isEnabled() || !action->isVisible() ||
+            (cutting ? cutDispatched : (!cutDispatched || pasteDispatched ||
+                GetClipboardSequenceNumber() != cutClipboard))) {
+        error = "move_action_or_clipboard_changed"; return false;
+    }
+    if (!prepareStage(req, cutting ? "before-move-cut" : "before-move-paste", error)) return false;
+    const DWORD priorClipboard = GetClipboardSequenceNumber();
+    if (cutting) cutDispatched = true;
+    else pasteDispatched = true;
+    out["business_dispatches"] = 1;
+    action->trigger();
+    if (popup && QApplication::activePopupWidget() == popup) popup->close();
+    if (cutting) {
+        cutClipboard = GetClipboardSequenceNumber();
+        out["cut_clipboard_changed"] = cutClipboard != priorClipboard;
+    }
+    return true;
+}
