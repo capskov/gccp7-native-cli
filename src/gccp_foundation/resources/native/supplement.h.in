@@ -1,6 +1,7 @@
 #include <QAbstractButton>
 #include <QComboBox>
 #include <QLineEdit>
+#include <QLabel>
 #include <QMetaMethod>
 #include <QTimer>
 
@@ -144,11 +145,22 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
             || !quantity || !quantity->isEnabled() || quantity->isReadOnly() || !quantity->text().isEmpty()
             || !unit || !unit->isEnabled() || !unit->isEditable() || !unit->currentText().isEmpty()
             || !confirm || confirm->text() != "确定"
-            || (op == "supplement.check" && (!cancel || !cancel->isEnabled() || cancel->text() != "取消"))) {
+            || !cancel || !cancel->isEnabled() || cancel->text() != "取消") {
         error = "supplement_default_fields_changed";
         return false;
     }
     const QStringList zeroFields{"m_pEdtRate", "1", "2", "3", "4", "5"};
+    QJsonArray formControls;
+    for (auto line : dialog->findChildren<QLineEdit*>()) if (line->isVisible()) {
+        const auto point = line->mapTo(dialog, QPoint(0, 0));
+        formControls.append(QJsonObject{{"name", line->objectName()}, {"value", line->text()},
+            {"x", point.x()}, {"y", point.y()}});
+    }
+    for (auto label : dialog->findChildren<QLabel*>()) if (label->isVisible()) {
+        const auto point = label->mapTo(dialog, QPoint(0, 0));
+        formControls.append(QJsonObject{{"label", label->text()}, {"x", point.x()}, {"y", point.y()}});
+    }
+    out["form_controls"] = formControls;
     for (const auto &field : zeroFields) {
         const auto line = oneVisible<QLineEdit>(dialog, field);
         if (!line || line->text() != "0") { error = "supplement_price_not_zero"; return false; }
@@ -159,6 +171,37 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     name->setText(kName);
     unit->setEditText(kUnit);
     quantity->setText(kQuantity);
+    const QStringList componentNames{"1", "2", "3"};
+    const QStringList componentValues{kLabor, kMaterial, kMachine};
+    const QStringList componentLabels{"人工费", "材料费", "机械费"};
+    for (int i = 0; i < 3; ++i) {
+        auto field = oneVisible<QLineEdit>(dialog, componentNames[i]);
+        int labels = 0;
+        for (auto label : dialog->findChildren<QLabel*>()) if (label->isVisible()
+                && label->text().simplified().remove(' ') == componentLabels[i]) {
+            const auto lp = label->mapTo(dialog, QPoint(0, 0));
+            const auto fp = field->mapTo(dialog, QPoint(0, 0));
+            if (lp.x() < fp.x() && qAbs(lp.y() - fp.y()) <= 2) ++labels;
+        }
+        if (!field->isEnabled() || field->isReadOnly() || labels != 1) {
+            cancel->click(); error = "supplement_component_identity_changed"; return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i)
+        oneVisible<QLineEdit>(dialog, componentNames[i])->setText(componentValues[i]);
+    oneVisible<QLineEdit>(dialog, "m_pEdtRate")->setText(kDirectPrice);
+    for (int i = 0; i < 3; ++i) {
+        if (oneVisible<QLineEdit>(dialog, componentNames[i])->text().toDouble() != componentValues[i].toDouble()) {
+            cancel->click(); error = "supplement_component_value_not_accepted"; return false;
+        }
+    }
+    if (oneVisible<QLineEdit>(dialog, "4")->text() != "0"
+            || oneVisible<QLineEdit>(dialog, "5")->text() != "0"
+            || oneVisible<QLineEdit>(dialog, "m_pEdtRate")->text().toDouble() != kDirectPrice.toDouble()) {
+        cancel->click(); error = "supplement_direct_cost_sum_changed"; return false;
+    }
+    out["direct_cost_components"] = QJsonObject{{"labor", kLabor}, {"material", kMaterial}, {"machine", kMachine}};
+    out["direct_price"] = kDirectPrice;
     if (code->text() != kCode || name->text() != kName || unit->currentText() != kUnit
             || quantity->text() != kQuantity || !confirm->isEnabled()) {
         if (op == "supplement.check") cancel->click();

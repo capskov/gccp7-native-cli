@@ -331,7 +331,7 @@ def reconcile_pre_dispatch_stop(store, worker, request, original, result, *, can
     return final
 
 
-def reconcile_rounded_quantity(store, worker, config, request, result, *, reviewed_expression=None):
+def reconcile_rounded_quantity(store, worker, config, request, result, *, reviewed_expression=None, scale_assertion=False):
     from .native_build import profile_path
     from .native_runtime import displayed_quantity, is_blank_quota, quota_trace_note
     from .native_worker_support import RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, rows, snap, table
@@ -391,7 +391,7 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
         records = [Path(p).resolve(strict=True) for p in result['ipc_records']]
         if len(records) < 3 or any(p.parent != worker.parent/'ipc' for p in records):
             raise Rejected('EVIDENCE_INCOMPLETE', 'Original IPC files required')
-        if reviewed_expression is None:
+        if reviewed_expression is None and not scale_assertion:
             sent, observed, blocked = (json.loads(p.read_text(encoding='utf-8')) for p in records[-3:])
             valid_sequence = ([item['operation'] for item in (sent, observed, blocked)] ==
                               ['quantity.normal.one', 'inspect', 'resources.key.up']
@@ -633,10 +633,22 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
                 and result.get('save_dispatches') == 0 and result.get('error_type') == 'TimeoutError'
                 and len(result.get('ipc_records', [])) == 1 and not result.get('job_id')):
             return reconcile_inspection_timeout(store, worker, request, original, result, inspector)
-        if (request.get('navigate_anchor') is True and config.get('selected_anchor_contract') == 1
+        if (request.get('selected_anchor') is True and config.get('selected_anchor_contract') == 1
                 and result.get('command_id') == request['command_id'] and result.get('save_dispatches') == 0
-                and result.get('error') == 'Native request blocked: anchor_navigation_step_mismatch'):
-            return reconcile_pre_dispatch_stop(store, worker, request, original, result)
+                and (result.get('error') == 'Native request blocked: section_anchor_not_selected'
+                     or request.get('navigate_anchor') is True
+                     and result.get('error') == 'Native request blocked: anchor_navigation_step_mismatch')):
+            from .native_worker_support import execution_lock
+            project = store.db.execute('SELECT file_id FROM projects WHERE project_id=?', (request['project_id'],)).fetchone()
+            with execution_lock(store.root, project['file_id']):
+                return reconcile_pre_dispatch_stop(store, worker, request, original, result)
+        if (config.get('selected_anchor_contract') == 1 and request.get('save') is False
+                and result.get('command_id') == request['command_id'] and result.get('save_dispatches') == 0
+                and result.get('error_type') == 'AssertionError'
+                and config.get('expected_live_identity', {}).get('unit') == '10m'):
+            # Verify the original formula, one original quantity dispatch and full unchanged context.
+            # This only closes the old receipt; it never repeats insertion or quantity entry.
+            return reconcile_rounded_quantity(store, worker, config, request, result, scale_assertion=True)
         if (config.get('selected_anchor_contract') == 1 and result.get('command_id') == request['command_id']
                 and result.get('save_dispatches') == 0 and result.get('error') in (
                     'Native request blocked: candidate_model_not_unique', 'Native request blocked: candidate_row_bound_rejected')):
@@ -776,7 +788,24 @@ def main(argv=None):
     identity.add_argument('--query-status', action='store_true', help='Inspect the current native query window without writing')
     identity.add_argument('--close-query', action='store_true', help='Close one verified native query window and verify the budget')
     candidates.add_argument('--db', type=Path)
+    readonly = sub.add_parser('read-open', help='Observe a verified open GPB6/GPB7; never enables writes')
+    readonly.add_argument('--workcopy', required=True, type=Path)
+    readonly.add_argument('--expected-sha256', required=True)
+    readonly.add_argument('--runtime-root', required=True, type=Path)
+    navigation = readonly.add_mutually_exclusive_group()
+    navigation.add_argument('--unit-path', action='append', help='Exact hierarchy name; repeat for each level')
+    navigation.add_argument('--tab', help='Unique visible enabled tab text; unavailable views are rejected')
+    navigation.add_argument('--ribbon', help='Unique ribbon page title in the fingerprint-verified Qtitan host')
     native = sub.add_parser('native-inspect'); native.add_argument('--runtime', required=True, type=Path)
+    select_quota = sub.add_parser('quota-select', help='Navigate to one exact quota and verify unchanged budget')
+    select_quota.add_argument('--state', required=True, type=Path)
+    select_quota.add_argument('--runtime-root', required=True, type=Path)
+    select_quota.add_argument('--project-id', required=True)
+    select_quota.add_argument('--path', required=True)
+    price_confirm = sub.add_parser('supplement-price-confirm', help='Continue the original owned supplement price allocation dialog')
+    price_confirm.add_argument('--state', required=True, type=Path)
+    price_confirm.add_argument('--runtime-root', required=True, type=Path)
+    price_confirm.add_argument('--command-id', required=True)
     binding.add_argument('--price-summary', action='store_true', help='Bind from the native resource summary')
     prices = sub.add_parser('price-catalog', help='Read the local Beijing construction information-price package')
     prices.add_argument('--package', type=Path)
@@ -878,15 +907,22 @@ def main(argv=None):
     supplement.add_argument('--unit', required=True, choices=('m', 'm2', 'm3', '段', '项', '套', '组', '个', '处', '道'))
     supplement.add_argument('--parent-section', required=True, action='append')
     supplement.add_argument('--navigate-anchor', action='store_true')
+    supplement.add_argument('--fee-components', type=Path,
+                            help='Disabled: component form values are not yet verified to persist')
     supplement.add_argument('--check-only', action='store_true',
                             help='Open the original form, check fields and cancel without changing the budget')
+    supplement_reconcile = sub.add_parser('quota-supplement-reconcile', help='Read back one original zero-price insertion without replay')
+    for flag in ('state', 'inspector'):
+        supplement_reconcile.add_argument('--' + flag, required=True, type=Path)
+    supplement_reconcile.add_argument('--command-id', required=True)
+    supplement_reconcile.add_argument('--accept-zero-price', action='store_true', required=True)
     material = sub.add_parser('material-edit', help='Edit one existing main material by verified row identity')
     for flag in ('state', 'runtime-root'):
         material.add_argument('--' + flag, required=True, type=Path)
     for flag in ('project-id', 'command-id', 'path', 'quota-code', 'quota-quantity',
                  'quota-note', 'material-code', 'expected', 'value'):
         material.add_argument('--' + flag, required=True)
-    material.add_argument('--field', required=True, choices=('name', 'content', 'quota-name', 'quota-note', 'concrete-grade'))
+    material.add_argument('--field', required=True, choices=('name', 'content', 'quota-name', 'quota-note', 'concrete-grade', 'quota-price'))
     material.add_argument('--quota-name', help='Also match the full parent quota name')
     material.add_argument('--quota-unit', help='Also match the parent quota unit')
     material.add_argument('--resource-name', action='store_true', help='Edit the name of one exact quota resource')
@@ -906,6 +942,13 @@ def main(argv=None):
                  'quota-unit', 'quota-note', 'expected', 'value'):
         quantity.add_argument('--' + flag, required=True)
     quantity.add_argument('--check-only', action='store_true')
+    formula = sub.add_parser('quota-formula', help='Write one reviewed four-operator natural-quantity expression')
+    for name in ('state', 'runtime-root'):
+        formula.add_argument('--' + name, required=True, type=Path)
+    for name in ('project-id', 'command-id', 'path', 'quota-code', 'quota-name', 'quota-unit',
+                 'quota-note', 'expected', 'expression', 'reviewed-result'):
+        formula.add_argument('--' + name, required=True)
+    formula.add_argument('--check-only', action='store_true')
     cancel_quantity = sub.add_parser('quota-quantity-cancel', help='Cancel a pending quantity detail warning')
     cancel_quantity.add_argument('--state', required=True, type=Path)
     cancel_quantity.add_argument('--command-id', required=True)
@@ -1108,12 +1151,19 @@ def main(argv=None):
             if args.command == 'quota-run':
                 data = {**execute(args.state, args.db, manifest, request), 'runtime':str(manifest)}
         elif args.command == 'quota-supplement':
+            if args.fee_components:
+                raise Rejected('SUPPLEMENT_COMPONENTS_DISABLED', 'Component form persistence is unverified; use zero-price insertion and the accepted supplement price workflow')
             from .native_supplement import supplement_quota
             request = dict(project_id=args.project_id, code=args.code, name=args.name, unit=args.unit,
                            quantity=args.quantity, command_id=args.command_id, parent_sections=args.parent_section)
             if args.navigate_anchor:
                 request['navigate_anchor'] = True
+            if args.fee_components:
+                request['fee_components'] = json.loads(args.fee_components.read_text(encoding='utf-8-sig'))
             data = supplement_quota(args.state, args.runtime_root, args.inspector, request, check_only=args.check_only)
+        elif args.command == 'quota-supplement-reconcile':
+            from .native_supplement import reconcile_zero_price_supplement
+            data = reconcile_zero_price_supplement(args.state, args.command_id, args.inspector)
         elif args.command == 'resource-edit-reconcile':
             from .native_material_edit import reconcile_resource_edit
             data = reconcile_resource_edit(args.state, args.command_id, inspector=args.inspector)
@@ -1148,6 +1198,8 @@ def main(argv=None):
             )}
             data = edit_material(args.state, args.runtime_root, {**request, 'field': 'quantity'},
                                  check_only=args.check_only)
+        elif args.command == 'quota-formula':
+            raise Rejected('QUANTITY_FORMULA_DISABLED', 'Formula input is not live-accepted in this release; use numeric natural quantities')
         elif args.command == 'quota-quantity-cancel':
             from .native_material_edit import cancel_pending_quantity_edit
             data = cancel_pending_quantity_edit(args.state, args.command_id)
@@ -1294,6 +1346,16 @@ def main(argv=None):
                 data = price_command(args.state, args.runtime_root, args.project_id, operation='apply',
                                      command_id=args.command_id, items=items, assistant_root=args.assistant_root, native_direct=args.native_direct,
                                      check_only='select' if args.select_only else args.check_only)
+        elif args.command == 'read-open':
+            from .native_readonly import read_open
+            data = read_open(args.workcopy, args.expected_sha256, args.runtime_root,
+                             unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon)
+        elif args.command == 'supplement-price-confirm':
+            from .native_material_edit import confirm_supplement_price
+            data = confirm_supplement_price(args.state, args.runtime_root, args.command_id)
+        elif args.command == 'quota-select':
+            from .native_material_edit import select_budget_row
+            data = select_budget_row(args.state, args.runtime_root, args.project_id, args.path)
         elif args.command == 'native-inspect':
             _, worker = runtime_config(args.runtime)
             r = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'], capture_output=True,

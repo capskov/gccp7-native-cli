@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.acceptance-venv/
+.release-acceptance/
 build/
 dist/
 state/

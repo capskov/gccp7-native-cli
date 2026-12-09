@@ -4,6 +4,8 @@
 #include <QTabBar>
 #include <QTextDocumentFragment>
 #include <QTreeView>
+#include <QLineEdit>
+#include <QTimer>
 
 static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &target,
                                 QJsonObject &out, QString &error) {
@@ -78,11 +80,12 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     const auto op = req["operation"].toString();
     if (op == "inspect") return true;
     const bool cancelQuantity = op == "material.cancel-quantity";
+    const bool confirmPrice = op == "material.confirm-unit-price";
     if (op != "material.check" && op != "material.edit" && op != "material.focus"
-            && op != "material.select-unit" && !cancelQuantity) {
+            && op != "material.select-unit" && !cancelQuantity && !confirmPrice) {
         error = "operation_not_allowed"; return false;
     }
-    if ((!cancelQuantity && QApplication::activeModalWidget()) || QApplication::activePopupWidget()) {
+    if ((!cancelQuantity && !confirmPrice && QApplication::activeModalWidget()) || QApplication::activePopupWidget()) {
         error = "dialog_or_popup_active"; return false;
     }
     const auto target = req["expected_target"].toObject();
@@ -151,7 +154,7 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         return true;
     }
     if (!row.isValid() || (!resourceEdit && !row.parent().isValid())) { error = "invalid_material_row"; return false; }
-    if (col != 2 && col != 4 && col != 5 && col != 6 && col != 12 && !resourceEdit) { error = "invalid_edit_column"; return false; }
+    if (col != 2 && col != 4 && col != 5 && col != 6 && col != 7 && col != 12 && !resourceEdit) { error = "invalid_edit_column"; return false; }
     if (target.contains("concrete_grade")) {
         auto currentGetter = GetProcAddress(module, "?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
         const auto current = currentGetter
@@ -198,12 +201,39 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     QString editKind = "主";
     if (col == 2 && expectedKind == "部") editKind = "部";
     if (col == 4 || col == 12 || (col == 2 && expectedKind == "定")) editKind = "定";
-    if ((col == 2 || col == 12) && expectedKind == "换") editKind = "换";
-    if ((col == 2 || col == 4 || col == 12) && expectedKind == "补") editKind = "补";
+    if ((col == 2 || col == 4 || col == 12) && expectedKind == "换") editKind = "换";
+    if ((col == 2 || col == 4 || col == 7 || col == 12) && expectedKind == "补") editKind = "补";
+    if (col == 7 && expectedKind != "补") { error = "unit_price_only_for_supplement"; return false; }
     if (currentIndexEvidence(model, row)["values"] != target["material"]
             || (!resourceEdit && (currentIndexEvidence(model, row.parent())["values"] != target["quota"]
             || row.sibling(row.row(), 1).data().toString() != editKind))) {
         error = "edit_identity_changed"; return false;
+    }
+    if (confirmPrice) {
+        auto modal=QApplication::activeModalWidget();
+        if(col!=7 || expectedKind!="补" || !modal || modal->windowTitle()!="单价分摊"){
+            error="supplement_price_dialog_not_verified";return false;
+        }
+        const QString price=target["value"].toString();
+        int distribution=0,labels=0,fields=0,nonzero=0,yes=0,no=0;QAbstractButton *accept=nullptr;
+        for(auto label:modal->findChildren<QLabel*>())if(label->isVisible()){
+            auto text=QTextDocumentFragment::fromHtml(label->text()).toPlainText().simplified().remove(' ');
+            // The native caption rounds its total to zero decimals; the editable amount
+            // below must still equal the original exact reviewed price.
+            if(text=="单价分配(注意总和应该等于"+price+")"
+                    || text=="单价分配(注意总和应该等于"+QString::number(price.toDouble(),'f',0)+")")++distribution;
+            if(QStringList{"人工费","材料费","机械费"}.contains(text))++labels;
+        }
+        for(auto field:modal->findChildren<QLineEdit*>())if(field->isVisible()){
+            ++fields;auto text=field->text().trimmed();
+            if(!text.isEmpty() && text.toDouble()!=0){if(text.toDouble()!=price.toDouble()){error="price_distribution_differs";return false;}++nonzero;}
+        }
+        for(auto button:modal->findChildren<QAbstractButton*>())if(button->isVisible() && button->isEnabled()){
+            if(button->text()=="确定"){++yes;accept=button;}
+            if(button->text()=="取消")++no;
+        }
+        if(distribution!=1 || labels!=3 || fields!=3 || nonzero!=1 || yes!=1 || no!=1){error="price_distribution_controls_changed";return false;}
+        out["business_dispatches"]=1;out["supplement_price_confirmation"]=true;accept->click();return true;
     }
     if (cancelQuantity) {
         auto modal = QApplication::activeModalWidget();
@@ -238,6 +268,14 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     if (dispatched || !prepareStage(req, "01-before-material-edit", error)) return false;
     dispatched = true;
     out["business_dispatches"] = 1;
+    if(col==7 && expectedKind=="补"){
+        QTimer::singleShot(0,budgetWidget,[req](){
+            auto continuation=req;continuation["operation"]="material.confirm-unit-price";
+            QJsonObject confirmation;QString confirmationError;
+            nativeOperation(continuation,confirmation,confirmationError);
+        });
+        out["owned_price_confirmation_queued"]=true;
+    }
     const bool accepted = model->setData(cell, target["value"].toString(), Qt::EditRole);
     out["setter_accepted"] = accepted;
     if (!accepted) { error = "material_setter_rejected"; return false; }

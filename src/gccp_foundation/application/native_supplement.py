@@ -1,7 +1,7 @@
 """Open and submit a GCCP supplemental item with zero fee fields."""
 
 from contextlib import closing
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from pathlib import Path
 import re
@@ -16,7 +16,75 @@ from .native_delete import load_bridge, save_result
 from .native_runtime import _replace, find_section_path, is_blank_quota, normalize_quantity, render_transport
 from .native_worker_support import Ledger, RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, project_window_prefix, table
 from .ports import SessionContext
+from gccp_foundation.execution.session import exact_project_window
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
+
+
+def reviewed_components(value):
+    if not isinstance(value, dict) or set(value) != {'labor', 'material', 'machine'}:
+        raise Rejected('SUPPLEMENT_COMPONENTS_INVALID', 'Provide exactly labor, material and machine direct unit costs')
+    result = {key: normalize_quantity(raw, allow_zero=True) for key, raw in value.items()}
+    if any(Decimal(raw).as_tuple().exponent < -2 for raw in result.values()):
+        raise Rejected('SUPPLEMENT_COMPONENTS_INVALID', 'Direct unit costs require at most two decimal places')
+    total = sum(Decimal(raw) for raw in result.values())
+    if total <= 0 or total > 1000000:
+        raise Rejected('SUPPLEMENT_COMPONENTS_INVALID', 'Reviewed direct unit cost sum must be positive and bounded')
+    return result
+
+
+def reconcile_zero_price_supplement(state, command, inspector):
+    """Certify the partial zero-price insertion, never retry or claim a price was applied."""
+    with closing(Ledger(state)) as store:
+        record = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command,)).fetchone()
+        if not record or record['phase'] != 'armed_unknown':
+            raise Rejected('SUPPLEMENT_ORIGINAL_REQUIRED', 'One original pending supplemental intent is required')
+        project_id = record['project_id']
+        with execution_lock(store.root, project_id):
+            project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
+            meta = json.loads(project['metadata']); ctx = SessionContext(**meta['session'])
+            result = json.loads(record['result']); proof = store.read_evidence(result['preflight_evidence_id'], project_id)
+            data = proof['data']; request = data['request']
+            if (proof['kind'] != 'native_supplement_preflight' or proof['session_id'] != ctx.session_id
+                    or digest(request) != record['request_digest']):
+                raise Rejected('SUPPLEMENT_ORIGINAL_REQUIRED', 'Original supplemental preflight differs')
+            desktop = WindowsDesktop(); profile = RuntimeProfile.load(profile_path(ctx.profile_id))
+            profile.verify()
+            def same_window():
+                windows = [w for w in desktop.windows() if w['hwnd'] == ctx.hwnd and w['pid'] == ctx.pid
+                           and exact_project_window(w, meta['workcopy_path'])]
+                if (not meta.get('owned_workcopy') or len(windows) != 1
+                        or desktop.process(ctx.pid)['created_filetime'] != ctx.created_filetime):
+                    raise Rejected('SUPPLEMENT_SESSION_CHANGED', 'Original process and project window required')
+            same_window()
+            packets = [json.loads(Path(p).read_text(encoding='utf-8')) for p in result['ipc_records']]
+            commits = [p for p in packets if p['operation'] == 'supplement.commit']
+            if (len(commits) != 1 or commits[0]['request'].get('outer_intent_id') != data['intent_id']
+                    or commits[0]['receipt'].get('business_dispatches') != 1
+                    or commits[0]['receipt'].get('pid') != ctx.pid
+                    or commits[0]['receipt'].get('created_filetime') != ctx.created_filetime
+                    or any(p['operation'] not in ('inspect', 'supplement.open', 'supplement.select', 'supplement.commit') for p in packets)):
+                raise Rejected('SUPPLEMENT_ORIGINAL_REQUIRED', 'One matching original dispatch required')
+            config, worker = runtime_config(inspector)
+            if config.get('runtime_kind') != 'inspector':
+                raise Rejected('INSPECTOR_REQUIRED', 'Use the bound read-only inspector')
+            observed = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'],
+                                      capture_output=True, text=True, encoding='utf-8', check=True, timeout=50)
+            after = json.loads(observed.stdout)
+            if (after.get('pid') != ctx.pid or after.get('created_filetime') != ctx.created_filetime
+                    or after.get('business_dispatches') != 0 or not after.get('callback_on_app_thread')):
+                raise Rejected('SUPPLEMENT_SESSION_CHANGED', 'Fresh same-process zero-write readback required')
+            original = table(data['capture'], '工程量表达式')
+            parent = find_section_path(original['rows'], request['parent_sections'])['row_path_session_only']
+            zero_request = {key: value for key, value in request.items() if key != 'fee_components'}
+            actual = verify_supplement(original, table(after, '工程量表达式'), zero_request, parent)
+            same_window()
+            evidence = store.put_evidence(project_id, ctx.session_id, 'native_supplement_zero_price_reconciled',
+                                          dict(capture=after, original_dispatch=commits[0], preflight_evidence_id=result['preflight_evidence_id']))
+            result.update(status='native_supplement_zero_price_insert_verified_price_not_applied', evidence_id=evidence,
+                          quota=actual, price_applied=False, new_business_dispatches=0,
+                          remaining_work='Set and verify the reviewed unit price with a new distinct price-edit intent')
+            result.pop('error', None); save_result(store, result, 'readback_verified')
+            return result
 
 
 def supplement_quota(state, runtime_root, inspector, request, *, check_only=False):
@@ -28,6 +96,8 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
     if not request['name'].strip() or len(request['name']) > 100 or any(ord(c) < 32 for c in request['name']):
         raise Rejected('SUPPLEMENT_NAME_INVALID', 'Provide one nonempty supplemental item name')
     request['quantity'] = normalize_quantity(request['quantity'])
+    if 'fee_components' in request:
+        raise Rejected('SUPPLEMENT_COMPONENTS_DISABLED', 'Native component persistence is not accepted in this release')
     project_id = request['project_id']
     signature = digest(request)
     config, observer = runtime_config(inspector)
@@ -85,6 +155,10 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
                                          project_window_prefix(meta['workcopy_path']))
             constants = dict(kAnchor=anchor, kCode=request['code'], kName=request['name'],
                              kUnit=request['unit'], kQuantity=request['quantity'])
+            components = request.get('fee_components', dict(labor='0', material='0', machine='0'))
+            constants.update(kLabor=components['labor'], kMaterial=components['material'],
+                             kMachine=components['machine'],
+                             kDirectPrice=str(sum(Decimal(v) for v in components.values())))
             header = ''.join(f'static const QString {key} = QStringLiteral({json.dumps(value, ensure_ascii=False)});\n'
                              for key, value in constants.items())
             generated['operations.h'] = header + (TEMPLATES/'supplement.h.in').read_text(encoding='utf-8')
@@ -107,7 +181,8 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
                         or table(after, '工程量表达式')['rows'] != budget['rows']):
                     raise Rejected('SUPPLEMENT_CHECK_MISMATCH', 'Review the original form check and current budget')
                 return dict(status='native_supplement_form_checked', command_id=command, runtime=str(directory),
-                            opened_by_cli=opened, ipc_records=bridge.records, business_dispatches=0, save_dispatches=0)
+                            opened_by_cli=opened, ipc_records=bridge.records, business_dispatches=0, save_dispatches=0,
+                            fee_components=components, direct_price=constants['kDirectPrice'])
             intent = 'intent.'+uuid.uuid4().hex
             evidence = store.put_evidence(project_id, ctx.session_id, 'native_supplement_preflight',
                                           dict(request=request, capture=before, intent_id=intent))
@@ -125,7 +200,8 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
                 target = verify_supplement(budget, table(after, '工程量表达式'), request, parent)
                 proof = store.put_evidence(project_id, ctx.session_id, 'native_supplement_readback',
                                            dict(capture=after, dispatch=dispatched, preflight_evidence_id=evidence))
-                result.update(status='native_supplement_readback_verified_not_saved', quota=target, evidence_id=proof)
+                result.update(status='native_supplement_readback_verified_not_saved', quota=target, evidence_id=proof,
+                              fee_components=components, direct_price=constants['kDirectPrice'])
                 save_result(store, result, 'readback_verified')
                 return result
             except (InvalidOperation, ValueError, OSError, RuntimeError) as exc:
@@ -163,15 +239,26 @@ def verify_supplement(before, after, request, parent):
         raise ValueError('Expected one supplemental row with the approved code')
     row = matches[0]
     values = row['values']
+    price = sum(Decimal(v) for v in request.get('fee_components', {}).values())
+    amount = (Decimal(request['quantity']) * price).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
     if (row['row_path_session_only'].rsplit('/', 1)[0] != parent
             or values[1] != '补'
             or values[2:4] != [request['name'], request['unit']]
             or Decimal(values[4]) != Decimal(request['quantity']) or Decimal(values[6]) != Decimal(request['quantity'])
-            or Decimal(values[7]) != 0 or Decimal(values[8]) != 0):
-        raise ValueError('Supplemental row identity, quantities or zero prices differ')
+            or Decimal(values[7]) != price or Decimal(values[8]) != amount):
+        raise ValueError('Supplemental row identity, quantities or reviewed direct costs differ')
 
     def normalized(model, exclude=None):
-        return [(r['depth'], r['values']) for r in model['rows'] if r is not exclude and not is_blank_quota(r['values'])]
+        result = []
+        for r in model['rows']:
+            if r is exclude or is_blank_quota(r['values']):
+                continue
+            v = r['values']
+            # Only monetary totals of the inserted row's ancestors may change.
+            if row['row_path_session_only'].startswith(r['row_path_session_only'] + '/'):
+                v = v[:7] + v[10:]
+            result.append((r['depth'], v))
+        return result
 
     if normalized(before) != normalized(after, row):
         raise ValueError('Unrelated budget data changed during supplementation')

@@ -43,13 +43,19 @@ def normalize_quantity(quantity, *, allow_zero=False):
 
 
 def displayed_quantity(unit, quantity):
-    if unit in ('10m2', '100m2'):
-        shown = Decimal(quantity) / Decimal(unit[:-2])
+    if unit in ('10m', '100m', '10m2', '100m2'):
+        scale = {'10m': 10, '100m': 100, '10m2': 10, '100m2': 100}[unit]
+        shown = Decimal(quantity) / Decimal(scale)
         if shown.normalize().as_tuple().exponent < -4:
-            raise Rejected('QUANTITY_NOT_REVIEWED', 'Scaled area quantities with more than four display decimals are unverified')
+            raise Rejected('QUANTITY_NOT_REVIEWED', 'Scaled quantities with more than four display decimals are unverified')
         return normalize_quantity(format(shown.normalize(), 'f'))
-    if unit in ('10m3', '100m'):
+    if re.match(r'^\d', unit):
         raise Rejected('QUANTITY_UNIT_NOT_REVIEWED', 'This scaled unit has no verified quantity write contract')
+    if unit == 't':
+        shown = Decimal(quantity).quantize(Decimal('0.001'), rounding=ROUND_HALF_UP)
+        if shown == 0:
+            raise Rejected('QUANTITY_BELOW_DISPLAY_PRECISION', 'The quantity would round to zero in the displayed field')
+        return normalize_quantity(shown)
     if unit not in ('m', 'm3'):
         return quantity
     shown = Decimal(quantity).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
@@ -563,9 +569,12 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
                     and children[-2]['values'][0] and children[-2]['values'][1] == '定'
                     and current_is(children[-2])):
                 preceding_anchor_values = children[-2]['values']
-            if navigate_anchor and not current_is(anchor) and preceding_anchor_values is None:
-                navigation_rows = bounded_anchor_route(budget['rows'], cursor, anchor)
-                direct_anchor = cursor.get('verified') is True and not navigation_rows
+            if navigate_anchor and not current_is(anchor):
+                # Select the exact reviewed model index through the pinned native method.
+                # The generated bridge still rechecks the full row, model and selected index.
+                # Keyboard steps can skip hidden blank/material rows and land in another section.
+                direct_anchor = cursor.get('verified') is True
+                preceding_anchor_values = None
             anchor_check = dict(path=anchor['row_path_session_only'], code=anchor['values'][0],
                 name=anchor['values'][2], selected=current_is(anchor),
                 trailing_blank_after_selected_quota=preceding_anchor_values is not None,
