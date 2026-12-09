@@ -12,6 +12,7 @@ static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &targe
     const auto expected = target["project_name"].toString();
     const auto unit = target["unit_name"].toString();
     const auto value = target["value"].toString();
+    const auto unitPath = target["unit_path"].toArray();
     QAbstractItemModel *model = nullptr;
     QTreeView *projectTree = nullptr;
     QModelIndex item;
@@ -21,6 +22,24 @@ static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &targe
         if (!tree || !tree->isVisible() || !tree->model()) continue;
         auto candidate = tree->model();
         if (candidate->thread() != qApp->thread() || candidate->rowCount() > 30) continue;
+        if (!unitPath.isEmpty()) {
+            if (unitPath.size() < 2 || unitPath.size() > 12 || unitPath.first().toString() != expected
+                    || unitPath.last().toString() != unit) { error="unit_path_identity_changed"; return false; }
+            QModelIndex parent; bool found=true;
+            for (const auto &name : unitPath) {
+                if (candidate->rowCount(parent) > 500) { found=false; break; }
+                int count=0; QModelIndex next;
+                for (int r=0; r<candidate->rowCount(parent); ++r) {
+                    auto index=candidate->index(r,0,parent);
+                    if (index.data().toString()==name.toString()) { ++count; next=index; }
+                }
+                if (count>1) { error="project_tree_target_not_unique"; return false; }
+                if (count==0) { found=false; break; }
+                parent=next;
+            }
+            if (found) { model=candidate; projectTree=tree; item=parent; ++matches; }
+            continue;
+        }
         for (int i = 0; i < candidate->rowCount(); ++i) {
             auto index = candidate->index(i, 0);
             if (index.data().toString() != expected || candidate->rowCount(index) == 0) continue;
@@ -70,6 +89,13 @@ static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &targe
     out["business_dispatches"] = 1;
     out["setter_accepted"] = model->setData(item, value, Qt::EditRole);
     out["tree_name"] = edited.data().toString();
+    if (!unitPath.isEmpty()) {
+        QJsonArray actual; QModelIndex current=edited;
+        while(current.isValid()) { actual.prepend(current.data().toString()); current=current.parent(); }
+        auto wanted=unitPath; wanted.replace(wanted.size()-1,value);
+        if (actual!=wanted) { error="unit_path_readback_changed"; return false; }
+        out["unit_path_after"]=actual;
+    }
     if (!out["setter_accepted"].toBool() || out["tree_name"].toString() != value) {
         error = "project_tree_rename_not_verified"; return false;
     }

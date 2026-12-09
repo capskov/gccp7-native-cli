@@ -3,11 +3,11 @@ name: gccp7-native-cli
 description: 当用户说“用 CLI 操作”“原生桥”“中间桥”，或要求在当前广联达 GCCP7 概算中查定额、套定额、填量、补项、删项时，使用 Windows 本机 gccp 命令执行和核对。Use for Glodon GCCP7 estimate operations through its native CLI.
 ---
 
-**0.3.3已验证范围：数字自然量入口可用；`quota-formula`及`quota-supplement --fee-components`均在派发前禁用。补项先以零价插入，再用已验证的`material-edit --field quota-price`填单价。原生单价分摊确认按原命令续接，不重复设置。**
+**沿用 0.3.3 的实机验证范围：数字自然量入口可用；`quota-formula`及`quota-supplement --fee-components`均在派发前禁用。补项先以零价插入，再用已验证的`material-edit --field quota-price`填单价。原生单价分摊确认按原命令续接，不重复设置。**
 
 故障事实、恢复边界与尚未验收项见[数量与定位复盘](references/docs/incident-quantity-selection.md)。
 
-# GCCP7 原生桥 CLI · 0.3.3
+# GCCP7 原生桥 CLI · 0.3.4
 
 **强制：先选左侧正确单位工程，再进预算书，核对工程、分部、定额行和【工程量公式／工程量表达式】栏。公式按实际基础单位填写，不预除10、100等定额倍数，由广联达自动换算。**
 
@@ -17,7 +17,7 @@ description: 当用户说“用 CLI 操作”“原生桥”“中间桥”，�
 
 `quota-run --quantity`及`quota-quantity --value`写预算公式栏；当前CLI数字参数尚不接受原算式字符串，软件原式保留于计量依据，不能声称已通过CLI输入原式。`--expected`传旧公式而非旧显示量。资源`content`是定额含量；补项`quota-supplement --quantity`走补充子目表单，均与普通定额公式栏不同。
 
-首次加载时向用户说明本技能对应 GCCP7 原生桥 CLI 0.3.3，并用实际执行的 gccp --version 核对，出现版本差异时明确说明。
+首次加载时向用户说明本技能对应 GCCP7 原生桥 CLI 0.3.4，并用实际执行的 gccp --version 核对，出现版本差异时明确说明。
 
 ## 首次接手
 

@@ -565,7 +565,7 @@ options:
 usage: - unit-rename [-h] --state STATE --runtime-root RUNTIME_ROOT
                      --project-id PROJECT_ID --command-id COMMAND_ID
                      --project-name PROJECT_NAME --expected EXPECTED --value
-                     VALUE [--check-only]
+                     VALUE [--check-only] [--unit-path UNIT_PATH]
 
 options:
   -h, --help            show this help message and exit
@@ -578,6 +578,7 @@ options:
   --value VALUE
   --check-only
 ~~~
+可重复传入 `--unit-path`，从项目根名称按层级到旧单位工程名称。先用 `--check-only` 核对。
 
 ## gccp unit-select
 

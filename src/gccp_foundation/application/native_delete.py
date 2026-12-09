@@ -107,6 +107,8 @@ def verified_delta(before, after, mode):
 
 
 def delete_quota(state, runtime_root, request):
+    phase_started = time.perf_counter()
+    timings = {}
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', request['command_id']):
         raise Rejected('IDENTIFIER_INVALID', 'Explicit bounded command_id required')
     sections = request.get('parent_sections')
@@ -168,7 +170,11 @@ def delete_quota(state, runtime_root, request):
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve existing CLI intent first')
             scope = hashlib.sha256(command_id.encode()).hexdigest()[:20]
             directory = Path(runtime_root).resolve()/'delete'/scope/uuid.uuid4().hex[:12]
+            timings['identity_and_session_ms'] = round((time.perf_counter()-phase_started)*1000)
+            phase_started = time.perf_counter()
             bridge = build_bridge(directory, profile, meta['session'], project_window_prefix(meta['workcopy_path']), request)
+            timings['bridge_prepare_compile_ms'] = round((time.perf_counter()-phase_started)*1000)
+            phase_started = time.perf_counter()
             try:
                 before = bridge.call('inspect', timeout=30)
             except TimeoutError as exc:
@@ -205,15 +211,17 @@ def delete_quota(state, runtime_root, request):
             intent = 'intent.'+uuid.uuid4().hex
             pre = store.put_evidence(project_id, ctx.session_id, 'native_quota_delete_preflight',
                                      dict(request=request, capture=before, intent_id=intent))
+            timings['preflight_identity_location_read_ms'] = round((time.perf_counter()-phase_started)*1000)
             result = dict(command_id=command_id, mode=mode, action=ACTIONS[mode][0],
                           target=target['values'], parent_id=request['parent_id'], preflight_evidence_id=pre,
-                          runtime=str(directory), save_dispatches=0, status='armed_unknown')
+                          runtime=str(directory), save_dispatches=0, status='armed_unknown', timings_ms=timings)
             with store._transaction():
                 if store.load_pending(project_id) or saves.active(project_id):
                     raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'A new pending action or Save blocks deletion')
                 store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
                     (command_id, project_id, signature, 'armed_unknown', encoded(result), int(time.time()*1000)))
             try:
+                phase_started = time.perf_counter()
                 dispatch = bridge.call('quota.delete', intent, timeout=30, expected_target=target['values'])
                 if not dispatch.get('native_delete_queued'):
                     raise ValueError('Native deletion did not return a dispatch acknowledgement')
@@ -221,6 +229,7 @@ def delete_quota(state, runtime_root, request):
                 after = bridge.call('inspect', timeout=30,
                                     expected_target=[target['path']] if mode == 'temporary' else None)
                 result.update(ipc_records=bridge.records)
+                timings['delete_and_first_full_read_ms'] = round((time.perf_counter()-phase_started)*1000)
                 if after['modals']:
                     pending = store.put_evidence(project_id, ctx.session_id, 'native_quota_delete_readback',
                         dict(dispatch=dispatch, capture=after, preflight_evidence_id=pre))
@@ -290,6 +299,7 @@ def require_confirmation(before, pending):
 
 
 def confirm_permanent(store, ctx, bridge, before, pending, intent, result):
+    confirmation_started = time.perf_counter()
     if result.get('confirmation_armed'):
         raise ValueError('Confirmation may have been dispatched. Do not send it again.')
     require_confirmation(before, pending)
@@ -303,6 +313,7 @@ def confirm_permanent(store, ctx, bridge, before, pending, intent, result):
         after = bridge.call('inspect', timeout=30)
     finally:
         result['ipc_records'] = list(dict.fromkeys(result['ipc_records'] + bridge.records))
+        result.setdefault('timings_ms', {})['confirmation_and_final_full_read_ms'] = round((time.perf_counter()-confirmation_started)*1000)
     return finish_delete(store, ctx, result, before, after, confirmed)
 
 

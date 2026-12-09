@@ -992,6 +992,8 @@ def main(argv=None):
     for flag in ('project-id', 'command-id', 'project-name', 'expected', 'value'):
         rename_unit.add_argument('--' + flag, required=True)
     rename_unit.add_argument('--check-only', action='store_true')
+    rename_unit.add_argument('--unit-path', action='append',
+                             help='Exact full project-tree path, repeated from root through expected unit')
     select_unit = sub.add_parser('unit-select', help='Select a unit and verify its budget view')
     for flag in ('state', 'runtime-root'):
         select_unit.add_argument('--' + flag, required=True, type=Path)
@@ -1226,6 +1228,8 @@ def main(argv=None):
             }[args.command])
             if args.command == 'unit-rename':
                 request['project_name'] = args.project_name
+                if args.unit_path:
+                    request['unit_path'] = args.unit_path
             data = edit_material(args.state, args.runtime_root, request, check_only=args.check_only)
         elif args.command == 'unit-select':
             from .native_material_edit import select_project_unit

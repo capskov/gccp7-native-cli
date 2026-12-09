@@ -25,6 +25,15 @@ def main_material_quantity(quota_quantity, content):
     return (Decimal(quota_quantity) * Decimal(content)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
 
 
+def validate_unit_path(path, project_name, expected):
+    if (not isinstance(path, list) or not 2 <= len(path) <= 12
+            or any(not isinstance(s, str) or not s.strip() or len(s) > 160
+                   or any(ord(c) < 32 for c in s) for s in path)
+            or path[0] != project_name or path[-1] != expected):
+        raise Rejected('UNIT_PATH_INVALID', 'Full path must start at the reviewed project and end at the exact old unit name')
+    return path
+
+
 def native_spec_replacement(old, actual, value):
     """Native catalog replacement changes code and clears price; never changes quantity."""
     return (len(old) == len(actual) == 13 and actual[3] == value
@@ -155,6 +164,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
     concrete_edit = request['field'] == 'concrete-grade'
     section_edit = request['field'] == 'section-name'
     unit_edit = request['field'] == 'unit-name'
+    if unit_edit and 'unit_path' in request:
+        validate_unit_path(request['unit_path'], request['project_name'], request['expected'])
     tree_edit = request['field'] == 'project-name' or unit_edit
     quota_text = request['field'] in ('quota-name', 'quota-note')
     text_edit = quota_text or section_edit
@@ -293,6 +304,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 target['project_name'] = request.get('project_name', request['expected'])
             if unit_edit:
                 target['unit_name'] = request['expected']
+                if 'unit_path' in request:
+                    target['unit_path'] = request['unit_path']
             if concrete_edit:
                 target.update(concrete_grade=request['expected'], concrete_code=request['material_code'])
             if resource_edit:
