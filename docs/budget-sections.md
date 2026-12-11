@@ -14,6 +14,8 @@ $anchor = @('--path', $anchorPath, '--expected', $anchorName)
 & $gccp section-rename @base --path $newPath --expected '' --value $newName --command-id 'section-name-001'
 ~~~
 
+若回执为 `NEEDS_RECONCILIATION`，不要再插入。在同一工程、同一单位预算书恢复“整个项目”视图，然后用原账本和原命令号执行 `section-insert-reconcile --state <原账本> --command-id <原命令号>`。它只核对原始派发和完整预算变化，不重新派发；成功后才可按返回的 `target_path` 命名。若整个预算有额外差异或原进程已变化，仍待核，不能强行继续。
+
 `$newPath` 取自插入回执的 `target_path`。插入一级分部调用原厂 InsertTitle。需要把新分部建在锚点下时，在两条插入命令后加 `--child`，调用 InsertSubTitle。 对已有直接定额的一级分部，原厂会把既有定额包入首个子分部。明确要这样重排时再加 --wrap-existing。对新建且完全空白的一级分部，可用其路径和名称运行 `section-insert --quota-anchor`，再通过 CLI 套首条定额。每次派发后回读实际层级和名称。
 
 ## 用 CLI 套进分部

@@ -34,6 +34,13 @@ class NativeReuseTests(unittest.TestCase):
             verify_paste(capture(before, anchor), capture(after, pasted),
                          dict(path='/0/0/0', quota=source['values']), dict(path='/0/0/1'))
 
+    def test_scaled_variants_keep_base_quantity_and_validate_display_contract(self):
+        variant = dict(material_name='测试主材', quantity='105')
+        self.assertEqual(normalize_variants([variant], '100m2'), [variant])
+        with self.assertRaises(Rejected) as error:
+            normalize_variants([variant], '10m3')
+        self.assertEqual(error.exception.code, 'QUANTITY_UNIT_NOT_REVIEWED')
+
     def test_batch_rejects_duplicate_variant_names_before_dispatch(self):
         with self.assertRaises(Rejected) as error:
             normalize_variants([dict(material_name='三通', quantity=1),

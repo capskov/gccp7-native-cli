@@ -137,3 +137,83 @@ def insert_section(state, runtime_root, request, *, check_only=False):
             except (ValueError, OSError, RuntimeError, KeyError) as exc:
                 native.save_result(store, {**result, 'error': str(exc), 'ipc_records': bridge.records})
                 raise native.Rejected('NEEDS_RECONCILIATION', 'Read back the original section insertion before any retry') from exc
+
+def verify_reconciled_insertion(ctx, proof, record, ipc, fresh):
+    """Verify the original dispatch and one strictly bounded change in a fresh whole-budget view."""
+    request = proof['data']['request']
+    try:
+        before, dispatched = (item['receipt'] for item in ipc)
+        if ([item['operation'] for item in ipc] != ['inspect', 'section.insert']
+                or ipc[1]['request'].get('outer_intent_id') != proof['data']['intent_id']
+                or proof['kind'] != 'native_section_insert_preflight'
+                or proof['session_id'] != ctx.session_id
+                or request['command_id'] != record['command_id']
+                or request['project_id'] != record['project_id']
+                or native.digest(request) != record['request_digest']
+                or any(item.get('status') != 'observed' or item.get('pid') != ctx.pid
+                       or item.get('created_filetime') != ctx.created_filetime
+                       for item in (before, dispatched, fresh))
+                or [item.get('business_dispatches') for item in (before, dispatched, fresh)] != [0, 1, 0]):
+            raise ValueError('Mismatched original insert evidence or process')
+        original = native.rows(native.table(proof['data']['capture'], '工程量表达式'))
+        if original != native.rows(native.table(before, '工程量表达式')):
+            raise ValueError('Stored preflight and original observation differ')
+        observed = native.rows(native.table(fresh, '工程量表达式'))
+        if any(items.get('/0', {}).get('values', [None] * 3)[2] != '整个项目'
+               for items in (original, observed)):
+            raise ValueError('Select the whole budget before readback')
+        path = request['path']
+        if request.get('wrap_existing') and any(key.startswith(path + '/') for key in original):
+            return wrapped_section_path(original, observed, path)
+        return insertion_path(original, observed, path if request['child'] or request['quota_anchor'] else '/0',
+                              kind='定' if request['quota_anchor'] else '部')
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        raise native.Rejected('SECTION_RECONCILIATION_EVIDENCE_MISMATCH', str(exc)) from exc
+
+
+def reconcile_section_insertion(state, command_id):
+    with closing(native.Ledger(state)) as store:
+        native.initialize_commands(store)
+        record = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
+        if record is None:
+            raise native.Rejected('COMMAND_CHANGED', 'The original section insert command is required')
+        project_id = record['project_id']
+        result = json.loads(record['result'] or '{}')
+        if record['phase'] == 'readback_verified' and result.get('status') == 'native_section_insert_verified_not_saved':
+            return {**result, 'receipt_only': True, 'new_business_dispatches': 0}
+        if record['phase'] != 'armed_unknown' or not result.get('preflight_evidence_id'):
+            raise native.Rejected('SECTION_RECONCILIATION_UNAVAILABLE', 'No pending section insertion to verify')
+        project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
+        with native.execution_lock(store.root, project['file_id']):
+            latest = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
+            if latest is None or dict(latest) != dict(record):
+                raise native.Rejected('COMMAND_CHANGED', 'The original command changed')
+            ctx = native.SessionContext(**json.loads(project['metadata'])['session'])
+            profile = native.profile_path(ctx.profile_id)
+            native.SessionManager(store, native.WindowsDesktop(), native.RuntimeProfile.load(profile)).validate_session(ctx)
+            proof = store.read_evidence(result['preflight_evidence_id'], project_id)
+            runtime = Path(result['runtime']).resolve()
+            if proof['kind'] != 'native_section_insert_preflight' or runtime.parent.name != 'section-insert':
+                raise native.Rejected('SECTION_RECONCILIATION_UNAVAILABLE', 'Not a section insertion receipt')
+            try:
+                paths = [Path(x).resolve(strict=True) for x in result['ipc_records']]
+                if not paths or any(p.parent != runtime / 'ipc' for p in paths):
+                    raise ValueError('Original IPC records are outside their runtime')
+                records = [json.loads(p.read_text(encoding='utf-8')) for p in paths]
+                dispatched = [item for item in records if item['operation'] == 'section.insert']
+                if len(dispatched) != 1:
+                    raise ValueError('Expected exactly one original insert dispatch')
+                inputs = [records[0], dispatched[0]]
+            except (ValueError, OSError, KeyError) as exc:
+                raise native.Rejected('SECTION_RECONCILIATION_EVIDENCE_MISMATCH', str(exc)) from exc
+            bridge = native.load_bridge(runtime)
+            fresh = bridge.call('inspect', timeout=25)
+            created = verify_reconciled_insertion(ctx, proof, record, inputs, fresh)
+            evidence = store.put_evidence(project_id, ctx.session_id, 'native_section_insert_readback',
+                dict(capture=fresh, dispatch=dispatched[0]['receipt'], preflight_evidence_id=result['preflight_evidence_id']))
+            result.update(status='native_section_insert_verified_not_saved', evidence_id=evidence,
+                          target_path=created, business_dispatches=1, new_business_dispatches=0,
+                          ipc_records=result['ipc_records'] + bridge.records)
+            result.pop('error', None)
+            native.save_result(store, result, 'readback_verified')
+            return result

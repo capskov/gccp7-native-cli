@@ -1,27 +1,13 @@
 # 广联达 GCCP7 原生桥 CLI
 
-**沿用 0.3.3 的实机验证范围：数字自然量入口可用；`quota-formula`及`quota-supplement --fee-components`均在派发前禁用。补项先以零价插入，再用已验证的`material-edit --field quota-price`填单价。原生单价分摊确认按原命令续接，不重复设置。**
-
-故障事实、恢复边界与尚未验收项见[数量与定位复盘](docs/incident-quantity-selection.md)。
-
-**强制：先确认工程、左侧单位工程/分部、预算书定额行和【工程量公式／工程量表达式】栏，再填量。公式按实际基础单位填，不预除定额倍数。**
-
-| 实际工程量 | 公式栏输入 | 定额单位 | 工程量列显示 |
-| --- | --- | --- | --- |
-| 105㎡ | `105` | 10㎡ | 10.5 |
-| 105㎡ | `105` | 100㎡ | 1.05 |
-| 10m缘石 | `10` | 10m | 1 |
-
-广联达自动换算，不能再除以10或100。每次保留定额身份、公式输入、单位、显示量及合价的回读证据。`quota-run --quantity`、`quota-quantity --value`写预算公式栏；现有CLI只接受已核实的数字自然量，暂不接受原算式字符串，软件原算式须保留在计量依据中，不能冒称CLI已支持。`--expected`是旧公式值，不是旧显示量。资源`--content`是定额含量，`quota-supplement --quantity`走补充子目表单，都不能与预算公式栏混用。未验证的倍数单位在派发前阻断。
-
-**建议：默认填数字；数量表换单位、合并分项时，使用已验收的可选四则算式入口留痕，并逐项对应数量表、保留可追溯小计。** 算式功能独立验收，未通过前不能宣称已支持，也不阻塞数值报价。
+填写工程量先读[工程量输入与回读](docs/quantity-input.md)。操作范围和故障处理见[命令地图](docs/agent-commands.md)。
 
 **面向 AI Agent 的广联达 GCCP7 原生操作底座。** Agent 可以用结构化命令查定额、套入并填写新行的工程量、补项、删除和读回验证。CLI 在 Windows 本机通过版本锁定的 Qt 桥调用 GCCP 自己的业务动作，并记录回执。
 
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **当前版本** `0.3.5`（Windows x64，限定已验证广联达构建） · [实机验证与发布范围](docs/architecture.md) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **当前版本** `0.3.6`（Windows x64，限定已验证广联达构建） · [实机验证与发布范围](docs/architecture.md) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
 
 | 入口 | 当前范围 |
 | --- | --- |
@@ -39,7 +25,7 @@
 
 ## 价格助手
 
-Windows Build 包包含 CLI wheel 和独立报价助手。双击 `price-assistant/GCCP7-Price-Assistant.exe` 可查价，首次打开时选择自己的 SQLite 报价库。安装 CLI 时使用 `python -m pip install "gccp7_native_cli-0.3.5-py3-none-any.whl[assistant]"`，也可用 `gccp-price-assistant` 启动。AI 通过 `gccp price-apply` 调用同一载价模块。见[价格命令说明](docs/agent-commands.md#人材机载价)。
+Windows Build 包包含 CLI wheel 和独立报价助手。双击 `price-assistant/GCCP7-Price-Assistant.exe` 可查价，首次打开时选择自己的 SQLite 报价库。安装 CLI 时使用 `python -m pip install "gccp7_native_cli-0.3.6-py3-none-any.whl[assistant]"`，也可用 `gccp-price-assistant` 启动。AI 通过 `gccp price-apply` 调用同一载价模块。见[价格命令说明](docs/agent-commands.md#人材机载价)。
 
 ## 安装和绑定
 
@@ -141,11 +127,13 @@ $binding.data | Select-Object project_id, inspector, parents
 
 ## 给智能体使用
 
-Codex 在此仓库中可发现 `.agents/skills` 内的主技能和定额复用技能。跨项目使用时，将发布包中的两个技能目录解压到 Codex 用户技能目录，通常是 `%USERPROFILE%\.codex\skills`。技能和 Python wheel 分别安装。新对话可直接说“用 CLI 操作当前广联达概算”，也可输入 `$gccp7-quota-reuse` 指定复用流程。
+Codex 在源码仓库发现唯一主技能 `gccp7-native-cli`。跨项目用 Windows Build 的安装脚本，技能与 CLI wheel 仍分别部署。可说“用 CLI 操作当前广联达概算”或显式选择 `$gccp7-native-cli`。已有旧复用技能时按[技能升级说明](docs/first-install.md#技能升级)移除后再使用新入口。
 
 可以把仓库链接和这条任务交给 Agent：
 
 > 使用 $gccp7-native-cli，在 Windows 本机先核对当前工程和匹配版本，只读检查北京2025管网定额 3-201（DN700）。返回候选身份、目标父项及计划使用的命令。等我确认工程和工程量后再执行套项。
+
+[Skill 知识架构](docs/skill-knowledge.md)说明阅读路线、内容迁移与验收。
 
 `AGENTS.md` 给仓库中的 Agent 提供导航，`llms.txt` 提供适合抓取的短索引。命令地图说明副作用、回执和异常恢复。技能使用本机 `gccp` CLI，运行前需要完成安装和绑定。
 

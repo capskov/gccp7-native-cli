@@ -1,5 +1,7 @@
 # 西王佐分部、倍数单位及待核命令
 
+> 此页为旧版本的现场记录，涉及“现版”的能力描述以记录当时为准。现在的能力与数量契约以[命令地图](agent-commands.md)和[数量输入](quantity-input.md)为准。
+
 ## 分部
 
 现版支持 section-rename、section-delete 和在已有一级、二级分部内套项。新建分部尚无实机验收通过的命令。现场已枚举 InsertTitle（插入分部）和 InsertSubTitle（插入子分部），创建锚点和写入结果仍需在测试工程验证。

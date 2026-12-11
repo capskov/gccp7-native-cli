@@ -155,8 +155,8 @@ def build_material_bridge(directory, command, meta, profile, *, operation='mater
 def edit_material(state, runtime_root, request, *, check_only=False):
     command = request['command_id']
     formula_edit = request['field'] == 'quantity-expression'
-    if formula_edit:
-        raise Rejected('QUANTITY_FORMULA_DISABLED', 'Use reviewed numeric natural quantities in this release')
+    if formula_edit and not re.fullmatch(r'[a-f0-9]{64}', request.get('trial_sha256', '')):
+        raise Rejected('QUANTITY_FORMULA_DISABLED', 'Pass the reviewed test-copy SHA-256; wildcard unlock is not supported')
     quota_edit = request['field'] in ('quantity', 'quantity-expression')
     quota_price = request['field'] == 'quota-price'
     resource_text_column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'])
@@ -183,7 +183,7 @@ def edit_material(state, runtime_root, request, *, check_only=False):
         raise Rejected('MATERIAL_PATH_INVALID', 'Use the current native-inspect material row path')
     if formula_edit:
         from .quantity_expressions import review_expression
-        reviewed = review_expression(request['value'], request['reviewed_result'])
+        reviewed = review_expression(request['value'], request['reviewed_result'], variables=request.get('variables'))
         request['evaluated_quantity'] = reviewed['evaluated_quantity']
     elif quota_edit or quota_price or request['field'] in ('content', 'resource-content'):
         request['value'] = normalize_quantity(request['value'], allow_zero=not quota_edit)
@@ -209,6 +209,15 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'",
                                         (project_id,)).fetchone()):
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve the pending command before editing')
+            if formula_edit:
+                import hashlib
+                trial = Path(meta['workcopy_path'])
+                if not trial.stem.endswith('测试版'):
+                    raise Rejected('QUANTITY_FORMULA_TEST_ONLY', 'Use an explicitly named 测试版 workcopy')
+                with trial.open('rb') as stream:
+                    trial_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if trial_hash != request['trial_sha256']:
+                    raise Rejected('QUANTITY_FORMULA_TEST_HASH_MISMATCH', 'The test copy differs from the reviewed snapshot')
             directory = Path(runtime_root).resolve() / 'material-edit' / uuid.uuid4().hex
             bridge = build_material_bridge(directory, command, meta, profile)
             before = bridge.call('inspect', timeout=25)
@@ -216,6 +225,18 @@ def edit_material(state, runtime_root, request, *, check_only=False):
             parent = path.rsplit('/', 1)[0]
             budget = table(before, '工程量表达式')
             original = rows(budget)
+            if formula_edit and request.get('variables'):
+                from .native_quantity_variables import VARIABLE_HEADERS, literal_variables, unique_table
+                variable_table = unique_table(before, VARIABLE_HEADERS)
+                def variables_from_live(snapshot):
+                    cols = [snapshot['headers'].index(v) for v in VARIABLE_HEADERS]
+                    return [dict(zip(('name','description','unit','formula','value'),
+                                     (row['values'][c] for c in cols),strict=True))
+                            for row in snapshot['rows']]
+                live_values = literal_variables(request['value'], variables_from_live(variable_table))
+                if set(live_values) != set(request['variables']) or any(
+                        Decimal(v) != Decimal(request['variables'][k]) for k,v in live_values.items()):
+                    raise Rejected('QUANTITY_FORMULA_VARIABLE_DRIFT', 'A referenced live variable differs from the review')
             if resource_edit and request.get('select_quota'):
                 owner = original.get(request['select_quota'], {}).get('values', [])
                 if (len(owner) != 13 or owner[:4] != [request['quota_code'], owner[1],
@@ -344,6 +365,13 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 action = bridge.call('material.edit', intent, expected_target=target, timeout=25)
                 after = bridge.call('inspect', timeout=25)
                 current = rows(table(after, '工程量表达式'))
+                if formula_edit and request.get('variables'):
+                    from .native_quantity_variables import verify_formula
+                    actual_variables = variables_from_live(unique_table(after, VARIABLE_HEADERS))
+                    verify_formula(table(after, '工程量表达式'), actual_variables, path,
+                                   request['value'],request['reviewed_result'])
+                    if variables_from_live(variable_table) != actual_variables:
+                        raise ValueError('A live quantity variable changed during the formula edit')
                 if tree_edit:
                     actual = [action.get('tree_name')]
                     identity_matches = current == original

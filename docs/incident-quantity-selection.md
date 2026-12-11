@@ -2,7 +2,7 @@
 
 本记录在修复期间建立。原始IPC、工程、账本、窗口标题和私有报价仅留在用户本机；本仓不包含这些样本。此页区分事实、根因假设、修复及尚未完成的验收，不以组件自检或本地测试替代实机通过。
 
-先读[填量规则](../README.md)、[命令地图](agent-commands.md)、[恢复约束](diagnostics.md)及[架构边界](architecture.md)。
+先读[填量规则](quantity-input.md)、[命令地图](agent-commands.md)、[恢复约束](diagnostics.md)及[架构边界](architecture.md)。
 
 ## 故障记录
 

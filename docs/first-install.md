@@ -1,6 +1,6 @@
 # 新电脑安装与验收
 
-从 [GitHub Releases](https://github.com/capskov/gccp7-native-cli/releases/latest) 下载 Windows Build ZIP 和 SHA256SUMS.txt，核对哈希后解压。ZIP 含 CLI、独立查价助手、两个 Codex 技能和参考文档。安装需要 Windows x64、Python 3.12 x64、已激活的广联达 GCCP7 和 C++ 构建工具。
+从 [GitHub Releases](https://github.com/capskov/gccp7-native-cli/releases/latest) 下载 Windows Build ZIP 和 SHA256SUMS.txt，核对哈希后解压。ZIP 含 CLI、独立查价助手、统一的 GCCP7 Codex 技能和参考文档。安装需要 Windows x64、Python 3.12 x64、已激活的广联达 GCCP7 和 C++ 构建工具。
 
 ## 配置
 
@@ -18,7 +18,7 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override "-
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-windows.ps1 -DownloadQt
 ~~~
 
-安装脚本在 CLI 能通过 doctor 后安装两个技能，并写入实际 gccp.exe 路径。重开 PowerShell 和 Codex，让它们读取新的用户工具链变量和技能。
+安装脚本在 CLI 能通过 doctor 后安装主技能，并写入实际 gccp.exe 路径。重开 PowerShell 和 Codex，让它们读取新的用户工具链变量和技能。
 
 验证 ZIP 时可以用全新安装路径和独立技能目录，例如 `-InstallRoot C:\GccpCliSmoke\cli -SkillRoot C:\GccpCliSmoke\skills -NoPersist`。正常安装采用默认路径。
 
@@ -27,6 +27,12 @@ $gccp = Join-Path $env:LOCALAPPDATA 'GCCP7-Native-CLI/venv/Scripts/gccp.exe'
 & $gccp --version
 & $gccp doctor
 ~~~
+
+## 技能升级
+
+安装脚本检测目标技能目录内的旧版 `gccp7-quota-reuse`。默认提示并停止，不静默删除。确认退役后，用原安装参数加 `-RemoveLegacySkill`：先安装并校验新主 Skill，再删除该目录内身份核实的旧 Skill，不创建归档。旧目录或其内容若含链接则停止，由操作者定位真实来源。
+
+若曾手动在其他 Codex 扫描目录（例如项目级或自定义目录）复制旧技能，先查清来源，再手动移出相应扫描目录；安装器不接触其他工作区。重开 Codex，确认列表只出现主技能。若仅更新 CLI、不装技能，用 `-NoSkillInstall`，旧目录保持原状。
 
 ## 首次实机验收
 

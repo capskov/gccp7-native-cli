@@ -3,8 +3,8 @@
 面向 AI Agent 的广联达 GCCP7 原生操作底座。目标软件为 Windows x64 上已验证版本的 GCCP7。
 
 - 用户说“用 CLI 操作”“原生桥”“中间桥”或要求在广联达中套项时，先加载 [GCCP7 操作技能](.agents/skills/gccp7-native-cli/SKILL.md)并查[命令地图](docs/agent-commands.md)。从 Windows PowerShell 调用本机 `gccp`。
-- 默认用 `gccp catalog search` 查本机安装的广联达原厂索引，取 `vendor_id` 后用 `quota-run --vendor-id`。现场核对及原厂索引更新见[定额库工作流程](docs/catalog-workflow.md)。
-- 已有预算核查或同一定额需按主材变体重复套用时，先读 [定额复用技能](.agents/skills/gccp7-quota-reuse/SKILL.md)。同一适用定额可一次复制、批量向下追加。
+- 统一入口负责决定何时读取操作、专业和效率资料。命令参数以当前 CLI 帮助为准，定额搜索见[定额库工作流程](docs/catalog-workflow.md)，维护分工见[知识架构](docs/skill-knowledge.md)。
+- 已有预算核查或需按主材变体复用时，由主技能索引[定额复制操作](docs/quota-reuse.md)与相关专业、效率资料。
 - 实战以 CLI 为业务执行入口。先绑定并读回现有预算，再查定额索引和广联达现场候选，按实际能力套项、改量和删除。界面仅用于观察选区、菜单、编辑器、对话框和结果，或验证单个原生动作。
 - 后续概算修改默认沿用原生 CLI。已有命令直接调用。缺失或失效的动作先定位并验证原生入口，再修复或补充 CLI。
 - CLI 缺少动作或实机出错时，保留现场和原账本，查历史取证、Qt 动作及原生函数。拆成一次可观察的派发，用新入口和读回验证补齐能力。不要用连续界面录入替代研发，也不要把只读定位、编译或界面验证记成 CLI 写入成功。

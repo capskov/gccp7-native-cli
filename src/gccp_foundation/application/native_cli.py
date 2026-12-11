@@ -820,6 +820,11 @@ def main(argv=None):
     price_confirm.add_argument('--runtime-root', required=True, type=Path)
     price_confirm.add_argument('--command-id', required=True)
     binding.add_argument('--price-summary', action='store_true', help='Bind from the native resource summary')
+    shafts = sub.add_parser('shaft-quantity-plan', help='Compute reviewed shaft analogue quantities without project changes')
+    shafts.add_argument('--request', type=Path, required=True)
+    price_download = sub.add_parser('price-association-download', help='Download a public association price PDF; never modifies an estimate')
+    price_download.add_argument('--url', required=True)
+    price_download.add_argument('--output', type=Path, required=True)
     prices = sub.add_parser('price-catalog', help='Read the local Beijing construction information-price package')
     prices.add_argument('--package', type=Path)
     prices.add_argument('--period', help='Read both original local packages for YYYY-MM')
@@ -964,6 +969,8 @@ def main(argv=None):
                  'quota-note', 'expected', 'expression', 'reviewed-result'):
         formula.add_argument('--' + name, required=True)
     formula.add_argument('--check-only', action='store_true')
+    formula.add_argument('--trial-sha256')
+    formula.add_argument('--variable', action='append', default=[], metavar='NAME=VALUE')
     cancel_quantity = sub.add_parser('quota-quantity-cancel', help='Cancel a pending quantity detail warning')
     cancel_quantity.add_argument('--state', required=True, type=Path)
     cancel_quantity.add_argument('--command-id', required=True)
@@ -989,6 +996,9 @@ def main(argv=None):
     insertion_mode.add_argument('--child', action='store_true', help='Insert beneath the reviewed section')
     insert_section.add_argument('--wrap-existing', action='store_true', help='Authorize wrapping direct quotas when creating the first child')
     insert_section.add_argument('--check-only', action='store_true')
+    section_reconcile = sub.add_parser('section-insert-reconcile', help='Read back one previously dispatched section insertion')
+    section_reconcile.add_argument('--state', type=Path, required=True)
+    section_reconcile.add_argument('--command-id', required=True)
     rename_section = sub.add_parser('section-rename', help='Rename one verified budget section')
     for flag in ('state', 'runtime-root'):
         rename_section.add_argument('--' + flag, required=True, type=Path)
@@ -1218,7 +1228,20 @@ def main(argv=None):
             data = edit_material(args.state, args.runtime_root, {**request, 'field': 'quantity'},
                                  check_only=args.check_only)
         elif args.command == 'quota-formula':
-            raise Rejected('QUANTITY_FORMULA_DISABLED', 'Formula input is not live-accepted in this release; use numeric natural quantities')
+            import re
+            from .native_material_edit import edit_material
+            variables = {}
+            for v in args.variable:
+                name, sep, value = v.partition('=')
+                if not sep or not re.fullmatch(r'[A-Z]{1,24}', name) or name in variables:
+                    raise Rejected('QUANTITY_FORMULA_VARIABLE_INVALID', 'Use one NAME=VALUE per reviewed variable')
+                variables[name] = value
+            request = {key: getattr(args,key) for key in ('project_id','command_id','path',
+                       'quota_code','quota_name','quota_unit','quota_note','expected','reviewed_result')}
+            data = edit_material(args.state,args.runtime_root,
+                                 {**request,'field':'quantity-expression','value':args.expression,
+                                  'trial_sha256':args.trial_sha256 or '', 'variables':variables},
+                                 check_only=args.check_only)
         elif args.command == 'quota-quantity-cancel':
             from .native_material_edit import cancel_pending_quantity_edit
             data = cancel_pending_quantity_edit(args.state, args.command_id)
@@ -1235,6 +1258,9 @@ def main(argv=None):
             from .native_section_insert import insert_section
             request = {key: getattr(args, key) for key in ('project_id', 'command_id', 'path', 'expected', 'child', 'quota_anchor', 'wrap_existing')}
             data = insert_section(args.state, args.runtime_root, request, check_only=args.check_only)
+        elif args.command == 'section-insert-reconcile':
+            from .native_section_insert import reconcile_section_insertion
+            data = reconcile_section_insertion(args.state, args.command_id)
         elif args.command in ('section-rename', 'project-rename', 'unit-rename'):
             from .native_material_edit import edit_material
             request = {key: getattr(args, key) for key in (
@@ -1316,6 +1342,12 @@ def main(argv=None):
             from .quota_reuse import plan_reuse
             data = plan_reuse(json.loads(args.capture.read_text(encoding='utf-8-sig')),
                               json.loads(args.request.read_text(encoding='utf-8-sig')))
+        elif args.command == 'shaft-quantity-plan':
+            from .shaft_quantity_plan import plan_shaft_quantities
+            data = plan_shaft_quantities(json.loads(args.request.read_text(encoding='utf-8-sig')))
+        elif args.command == 'price-association-download':
+            from .association_download import download_association_pdf
+            data = download_association_pdf(args.url, args.output)
         elif args.command == 'price-catalog':
             from .information_prices import (combine_assistant_library, read_association_prices,
                 read_beijing_construction_prices, read_market_prices)

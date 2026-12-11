@@ -199,6 +199,22 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
     return observed
 
 
+def approved_quote_value(item, offer, basis, *, native_direct=False):
+    conversion = item.get('unit_conversion')
+    rate = Decimal(str(offer[basis]))
+    if not conversion:
+        return rate
+    if not native_direct or not isinstance(conversion, dict) or set(conversion) != {'kg_per_m', 'basis'}:
+        raise ValueError('Reviewed weight conversion is allowed only for native direct')
+    if offer.get('unit') != 't' or item['target'][4] != 'm':
+        raise ValueError('Weight conversion requires a tonne quote and metre target')
+    mass = Decimal(str(conversion['kg_per_m']))
+    source = conversion['basis']
+    if not mass.is_finite() or mass <= 0 or not isinstance(source, str) or not source.strip() or len(source) > 450:
+        raise ValueError('Provide a positive kg/m and reviewed weight evidence')
+    return (rate * mass / 1000).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
+
+
 def price_command(state, runtime_root, project_id, *, operation, command_id=None, items=(), check_only=False,
                   assistant_root=None, native_direct=False):
     reviewed = [reviewed_price(item) for item in items]
@@ -218,10 +234,10 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                     offer = item['quote']
                     rates = [Decimal(str(offer[key])) for key in ('ex_tax', 'incl_tax')]
                     valid = (basis in ('ex_tax', 'incl_tax') and
-                             Decimal(str(offer[basis])) == Decimal(str(item['price'])) and
+                             approved_quote_value(item, offer, basis, native_direct=native_direct) == Decimal(str(item['price'])) and
                              all(value.is_finite() and value > 0 and value.normalize().as_tuple().exponent >= -6
                                  for value in rates))
-                except (InvalidOperation, KeyError, TypeError):
+                except (InvalidOperation, KeyError, TypeError, ValueError):
                     valid = False
                 if not valid:
                     raise Rejected('PRICE_QUOTE_VALUE_CHANGED', 'Use the original quoted price and both tax amounts')

@@ -9,11 +9,15 @@ param(
     [switch] $DownloadQt,
     [string] $SkillRoot = (Join-Path $env:USERPROFILE '.codex/skills'),
     [switch] $NoSkillInstall,
+    [switch] $RemoveLegacySkill,
     [switch] $NoPersist
 )
 
 $ErrorActionPreference = 'Stop'
 $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+if (!$NoSkillInstall) {
+    & (Join-Path $PSScriptRoot 'install-skill.ps1') -SkillRoot $SkillRoot -RemoveLegacySkill:$RemoveLegacySkill -CheckOnly
+}
 $wheel = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'gccp7_native_cli-*.whl')
 if ($wheel.Count -ne 1) { throw 'Extract the Windows Build zip. Run its setup-windows.ps1 next to the CLI wheel.' }
 if ($Python) { $pythonArgs = @() } else { $Python = 'py'; $pythonArgs = @('-3.12') }
@@ -72,16 +76,8 @@ if (!$NoPersist) {
     foreach ($key in $toolPaths.Keys) { [Environment]::SetEnvironmentVariable($key, $toolPaths[$key], 'User') }
 }
 if (!$NoSkillInstall) {
-    $skills = [IO.Path]::GetFullPath($SkillRoot)
-    foreach ($name in @('gccp7-native-cli','gccp7-quota-reuse')) {
-        $source = Join-Path $PSScriptRoot "skills/$name"
-        $target = Join-Path $skills $name
-        New-Item -ItemType Directory -Path $target -Force | Out-Null
-        Copy-Item -Path (Join-Path $source '*') -Destination $target -Recurse -Force
-    }
-    $guide = Join-Path $skills 'gccp7-native-cli/references/local-installation.md'
-    ('PowerShell: $gccp = ''{0}''. Run & $gccp doctor after opening a new terminal.' -f $gccp.Replace("'","''")) |
-        Set-Content -LiteralPath $guide -Encoding utf8
+    & (Join-Path $PSScriptRoot 'install-skill.ps1') -SkillRoot $SkillRoot `
+        -Source (Join-Path $PSScriptRoot 'skills/gccp7-native-cli') -Gccp $gccp -RemoveLegacySkill:$RemoveLegacySkill
 }
 Write-Output "CLI installed: $gccp"
 & $gccp --version

@@ -32,9 +32,19 @@ jobs:
           if ($env:GITHUB_REF_NAME -ne "release/v$version") { throw 'Release branch and package version differ.' }
           python -m unittest discover -s tests/application
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_association_download.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gccp --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/packaging/check_skill_links.py . source
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./examples/build-windows.ps1 -Python (Get-Command python).Source -Output "$env:RUNNER_TEMP/gccp-release"
+          $scratch = "$env:RUNNER_TEMP/gccp-skill-smoke"
+          ./tests/packaging/skill-package-smoke.ps1 -Package "$env:RUNNER_TEMP/gccp-release/Gccp7NativeCli-v$version-Windows-Build.zip" -Scratch $scratch
+          python tests/packaging/check_skill_links.py $scratch package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/packaging/check_skill_links.py "$scratch/clean/skills" installed
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Publish checked assets
         shell: pwsh
         env:

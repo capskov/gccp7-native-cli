@@ -90,19 +90,7 @@ def verify_formula(budget, variables, row_path, expression, reviewed_result):
     row = dict(zip(budget['headers'], rows[0]['values']))
     if row['类别'] not in ('定', '换', '补') or row['工程量表达式'] != expression:
         raise Rejected('QUANTITY_VARIABLE_TARGET_MISMATCH', 'Quota kind or exact stored expression differs')
-    names = set(re.findall(r'[A-Z]+', expression))
-    if not names:
-        raise Rejected('QUANTITY_VARIABLE_REVIEW_INVALID', 'An uppercase variable reference is required')
-    values = {}
-    for name in names:
-        matches = [variable for variable in variables if variable['name'].upper() == name]
-        if (len(matches) != 1 or matches[0]['name'] != name or matches[0]['unit']
-                or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', matches[0]['formula'])
-                or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', matches[0]['value'])
-                or Decimal(matches[0]['formula']) != Decimal(matches[0]['value'])):
-            raise Rejected('QUANTITY_VARIABLE_VALUE_UNVERIFIED',
-                           f'{name} must resolve uniquely to a unitless literal with matching formula and value')
-        values[name] = matches[0]['value']
+    values = literal_variables(expression, variables)
     review = review_expression(expression, reviewed_result, variables=values)
     natural = review['evaluated_quantity']
     unit = row['单位']
@@ -118,3 +106,21 @@ def verify_formula(budget, variables, row_path, expression, reviewed_result):
     return dict(row_path=row_path, code=row['编码'], name=row['名称'], unit=unit,
                 expression=expression, natural_quantity=natural, displayed_quantity=displayed,
                 variable_values=values)
+
+
+
+def literal_variables(expression, variables):
+    names = set(re.findall(r'[A-Z]+', expression))
+    if not names:
+        raise Rejected('QUANTITY_VARIABLE_REVIEW_INVALID', 'An uppercase variable reference is required')
+    values = {}
+    for name in names:
+        matches = [variable for variable in variables if variable['name'].upper() == name]
+        if (len(matches) != 1 or matches[0]['name'] != name or matches[0]['unit']
+                or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', matches[0]['formula'])
+                or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', matches[0]['value'])
+                or Decimal(matches[0]['formula']) != Decimal(matches[0]['value'])):
+            raise Rejected('QUANTITY_VARIABLE_VALUE_UNVERIFIED',
+                           f'{name} must resolve uniquely to a unitless literal with matching formula and value')
+        values[name] = matches[0]['value']
+    return values
