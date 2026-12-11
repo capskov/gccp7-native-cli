@@ -52,7 +52,19 @@
 
 需要先建预算分部时，按 [分部创建与套项](budget-sections.md) 操作。
 
+## 从费用汇总或项目层进入指定单位的预算书
+
+先核对本机保存文件的完整路径与 SHA-256。以树从根到叶的真实层级重复提供 `--unit-budget`（不要用样例名代替在界面实际看到的名字）：
+
+```powershell
+gccp read-open --workcopy $estimate --expected-sha256 $sha --runtime-root $runtime --unit-budget '工程全名' --unit-budget '单项工程全名' --unit-budget '管网工程'
+```
+
+该入口先核对并选择唯一工程树路径，然后在必要时打开唯一可用的“预算书”，再次回读当前单位和预算表。重复标签、树路径不唯一或表结构未证实时停止，不猜选第一个标签。成功回执仍为 `write: false`；进入该视图并核对预算锚点后，才按既有流程绑定写入。原 `--tab` 还是明确、单独的导航动作。
+
 ## 人材机载价
+
+`price-view` 保留原完整 rows，并另返回 `missing_price_rows`（正用量且市场价为零或空白，包括锁价行）以及 `unclassified_price_rows`（字段异常需人工核对）。预算书补充子目的零单价不一定出现在人材机汇总，须另外核预算书；不把锁价、停计或无报价擅自改成有效报价。
 
 在人材机汇总页选“全部”，用 `bind --price-summary` 绑定，再用 `price-view` 取完整清单。只为正用量、未锁定、市场价为零的行准备报价。
 
@@ -122,6 +134,8 @@ material-edit 接收 --state、--runtime-root、--project-id、--command-id、--
 助手不可用时，price-apply --native-direct 处理一条审核过的资源。默认仅填零价。换型后已带旧价时，必须提供 expected_current 的旧价、价源和数量。广联达可能将手改价标为“自行询价”，原报价及来源随证据记录保存。批量助手模式仍按原生选中资源、接收报价、应用修改流程执行。
 
 ## 定额工料机换料
+
+对于待补价主材，使用 `material-edit --field name --resource-spec --expect-unpriced` 并按原要求给完整父项、资源参数和 `--select-quota`（改预算书主材名称则不用 `--resource-spec`）。命令先核原行尚未计价，随后校验单价、合价及父定额回读。如果广联达带回了默认价，命令保留本次派发证据，返回 `MATERIAL_PRICE_STATE_CHANGED`，不保存、不重试、不擅自清除原有报价。人工在原工程确认并恢复这一行的待价状态，再以同一 command ID 对账。复制批次有同类价格回读保护，保留已确认变体及失败阶段回执，不重放整批。该约束不等于自动恢复广联达的停计标志，也无法限制广联达自行执行的自动保存。
 
 用 native-inspect 回读完整父定额和工料机行。使用 material-edit 的 --field name、--select-quota、--path 和原资源编码。改规格用 --resource-spec，改品名用 --resource-name。每次写入只改一个字段，先以 --check-only 预检。换算可能生成带 @ 后缀的新资源编码。载价前重新读取人材机汇总，核对新身份、数量及旧价，并按相同税口径选择报价。遇到写入待核时沿用原命令号做 resource-edit-reconcile。
 

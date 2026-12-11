@@ -17,6 +17,7 @@ from .native_worker_support import (
     Ledger, RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, project_window_prefix, rows, table,
 )
 from .ports import SessionContext
+from .price_state import PriceStateChanged, display_decimal, require_unchanged
 from gccp_foundation.execution.session import exact_project_window
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
@@ -160,6 +161,11 @@ def edit_material(state, runtime_root, request, *, check_only=False):
     quota_price = request['field'] == 'quota-price'
     resource_text_column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'])
     resource_text = resource_text_column is not None
+    identity_edit = request['field'] == 'name' or resource_text
+    price_slice = slice(8, 10) if resource_text else slice(7, 10)
+    expect_unpriced = request.get('expect_unpriced', False)
+    if expect_unpriced and not identity_edit:
+        raise Rejected('MATERIAL_PRICE_GUARD_INVALID', '--expect-unpriced requires a material name or specification edit')
     resource_edit = request['field'] == 'resource-content' or resource_text
     concrete_edit = request['field'] == 'concrete-grade'
     section_edit = request['field'] == 'section-name'
@@ -299,6 +305,14 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 expected_quantity = main_material_quantity(quota[6], request['value'])
             else:
                 expected_quantity = Decimal(material[6])
+            price_headers = (resources if resource_text else budget)['headers'][price_slice]
+            if expect_unpriced:
+                try:
+                    if (not material[price_slice] or len(price_headers) != len(material[price_slice])
+                            or any(display_decimal(cell) not in (None, Decimal(0)) for cell in material[price_slice])):
+                        raise ValueError('The reviewed material is not verifiably unpriced')
+                except (ValueError, ArithmeticError) as exc:
+                    raise Rejected('MATERIAL_EXPECTED_UNPRICED', str(exc)) from exc
             target = dict(path=path, material=material, quota=quota, column=column, value=request['value'])
             if tree_edit:
                 target['project_name'] = request.get('project_name', request['expected'])
@@ -368,6 +382,15 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     identity_matches = actual[1] == '主' and actual[3:5] == material[3:5]
                     read_quantity = Decimal(actual[6])
                     edited_path = path
+                if identity_edit and action.get('setter_accepted') is True and len(actual) == len(material) == 13:
+                    # Preserve existing catalog replacement behavior unless explicitly requiring pending pricing.
+                    recognized_reset = (request['field'] == 'resource-specification' and not expect_unpriced
+                                        and native_spec_replacement(material, actual, request['value']))
+                    if not recognized_reset:
+                        require_unchanged(price_headers, material[price_slice], actual[price_slice])
+                        if resource_text:
+                            require_unchanged(budget['headers'][7:10], quota[7:10],
+                                              current[edited_path]['values'][7:10])
                 if (action.get('business_dispatches') != 1 or action.get('setter_accepted') is not True
                         or (actual[column] if text_edit or tree_edit or resource_text else actual[column].replace(',', '')) != request['value']
                         or read_quantity != expected_quantity
@@ -406,6 +429,13 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                                   evaluated_quantity=request['evaluated_quantity'])
                 save_result(store, result, 'readback_verified')
                 return result
+            except PriceStateChanged as exc:
+                evidence = store.put_evidence(project_id, ctx.session_id, 'native_material_price_changed',
+                    dict(capture=after, dispatch=action, preflight_evidence_id=proof))
+                result.update(error=str(exc), blocker='MATERIAL_PRICE_STATE_CHANGED',
+                              price_change=exc.detail, evidence_id=evidence, ipc_records=bridge.records)
+                save_result(store, result)
+                raise Rejected('MATERIAL_PRICE_STATE_CHANGED', str(exc)) from exc
             except (ArithmeticError, ValueError, OSError, RuntimeError, KeyError) as exc:
                 result.update(error=str(exc), ipc_records=bridge.records)
                 save_result(store, result)
@@ -534,7 +564,7 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             request = data['request']
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
             if (evidence['kind'] != 'native_material_edit_preflight' or evidence['session_id'] != ctx.session_id
-                    or request['field'] not in ('content', 'resource-content', 'resource-name',
+                    or request['field'] not in ('name', 'content', 'resource-content', 'resource-name',
                                                 'resource-specification', 'quota-name', 'quota-note', 'concrete-grade', 'quantity')
                     or digest(request) != record['request_digest']):
                 raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The verified original resource intent is required')
@@ -566,7 +596,7 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                 bridge = load_bridge(result['runtime'])
                 after = bridge.call('inspect', timeout=25)
             else:
-                if request['field'] not in ('quota-name', 'quota-note', 'content', 'quantity', 'quantity-expression'):
+                if request['field'] not in ('quota-name', 'quota-note', 'name', 'content', 'quantity', 'quantity-expression'):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'A separate inspector is for budget rows only')
                 _, worker = runtime_config(inspector)
                 capture = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'],
@@ -648,6 +678,22 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                                for key, row in original.items() if key != path)):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The quota text readback differs')
                 return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
+            if request['field'] == 'name':
+                path = request['path']
+                owner = path.rsplit('/', 1)[0]
+                old = original[path]['values']
+                actual = current[path]['values']
+                if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
+                        or original.keys() != current.keys() or target['path'] != path
+                        or target['material'] != old or target['quota'] != original[owner]['values']
+                        or target['column'] != 2 or target['value'] != request['value']
+                        or old[1] != '主' or old[2] != request['expected']
+                        or actual != old[:2] + [request['value']] + old[3:]
+                        or any(current[key]['values'] != row['values']
+                               for key, row in original.items() if key != path)):
+                    raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH',
+                                   'Verify the renamed material and restore its reviewed pricing before reconciliation')
+                return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
             if request['field'] == 'content':
                 path = request['path']
                 owner = path.rsplit('/', 1)[0]
@@ -684,6 +730,10 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                            and actual[1:column] + actual[column+1:] == old_resource[1:column] + old_resource[column+1:])
                 if request['field'] == 'resource-specification' and native_spec_replacement(old_resource, actual, request['value']):
                     matches = True
+                if (result.get('blocker') == 'MATERIAL_PRICE_STATE_CHANGED' and
+                        (old_resource[8:10] != actual[8:10] or
+                         original[owner]['values'][7:10] != current[owner]['values'][7:10])):
+                    raise Rejected('MATERIAL_PRICE_STATE_CHANGED', 'Restore reviewed pricing before reconciliation')
             if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
                     or target_budget['current']['row_path_session_only'] != owner
                     or target['column'] != column or target['material'] != old_resource
@@ -711,5 +761,6 @@ def record_reconciled_material(store, project_id, ctx, result, after, dispatch, 
                   material=actual, target_path=path, readonly_reconciled=True,
                   new_business_dispatches=0)
     result.pop('error', None)
+    result.pop('blocker', None)
     save_result(store, result, 'readback_verified')
     return result

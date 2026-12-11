@@ -794,6 +794,8 @@ def main(argv=None):
     readonly.add_argument('--runtime-root', required=True, type=Path)
     navigation = readonly.add_mutually_exclusive_group()
     navigation.add_argument('--unit-path', action='append', help='Exact hierarchy name; repeat for each level')
+    navigation.add_argument('--unit-budget', action='append', metavar='EXACT_NAME',
+                            help='Select the exact unit path, then verify its budget; repeat for each level')
     navigation.add_argument('--tab', help='Unique visible enabled tab text; unavailable views are rejected')
     navigation.add_argument('--ribbon', help='Unique ribbon page title in the fingerprint-verified Qtitan host')
     native = sub.add_parser('native-inspect'); native.add_argument('--runtime', required=True, type=Path)
@@ -930,6 +932,8 @@ def main(argv=None):
     material.add_argument('--resource-content', action='store_true',
                           help='Edit the selected quota resource table, using its resource row path')
     material.add_argument('--select-quota', help='Select this verified parent quota path before a resource edit')
+    material.add_argument('--expect-unpriced', action='store_true',
+                          help='Require an unpriced material before a name edit; block unexpected price readback')
     material.add_argument('--check-only', action='store_true')
     resource_reconcile = sub.add_parser('resource-edit-reconcile', help='Verify an original resource edit without replay')
     resource_reconcile.add_argument('--state', required=True, type=Path)
@@ -1178,6 +1182,8 @@ def main(argv=None):
             for key in ('quota_name', 'quota_unit'):
                 if getattr(args, key) is not None:
                     request[key] = getattr(args, key)
+            if args.expect_unpriced:
+                request['expect_unpriced'] = True
             if args.resource_content:
                 if args.field != 'content':
                     raise Rejected('RESOURCE_FIELD_INVALID', 'Resource editing requires --field content')
@@ -1353,7 +1359,7 @@ def main(argv=None):
         elif args.command == 'read-open':
             from .native_readonly import read_open
             data = read_open(args.workcopy, args.expected_sha256, args.runtime_root,
-                             unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon)
+                             unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon, unit_budget=args.unit_budget)
         elif args.command == 'supplement-price-confirm':
             from .native_material_edit import confirm_supplement_price
             data = confirm_supplement_price(args.state, args.runtime_root, args.command_id)

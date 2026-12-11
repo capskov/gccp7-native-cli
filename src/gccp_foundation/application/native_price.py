@@ -18,6 +18,7 @@ from .native_worker_support import (
     Ledger, RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, file_sha256, project_window_prefix, table,
 )
 from .ports import SessionContext
+from .price_state import missing_market_prices
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 SUMMARY_HEADERS = ['编码', '类别', '名称', '规格型号', '单位', '数量', '市场价', '市场价合计',
@@ -250,7 +251,11 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                 if operation == '预算书':
                     return dict(view=operation, count=len(table(capture, '工程量表达式')['rows']), business_dispatches=0)
                 rows = summary(capture)
-                return dict(view=operation, count=len(rows), headers=SUMMARY_HEADERS, rows=rows, business_dispatches=0)
+                missing, unclassified = missing_market_prices(rows)
+                return dict(view=operation, count=len(rows), headers=SUMMARY_HEADERS, rows=rows,
+                            missing_price_count=len(missing), missing_price_rows=missing,
+                            unclassified_price_count=len(unclassified), unclassified_price_rows=unclassified,
+                            business_dispatches=0)
 
             initial = bridge.call('inspect')
             baseline = indexed_summary(initial)

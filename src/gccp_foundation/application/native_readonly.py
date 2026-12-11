@@ -72,11 +72,55 @@ def validate_view_schema(tab, capture):
         raise Rejected('READ_VIEW_SCHEMA_UNSUPPORTED', 'Selected view does not expose its verified table schema')
 
 
-def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None):
+BUDGET_HEADERS = {'编码', '类别', '名称', '单位', '工程量表达式', '工程量'}
+
+
+def verify_selected_unit(capture, path):
+    trees = capture.get('navigation_inventory', {}).get('trees', [])
+    if any(not tree.get('complete') and any(row.get('path') == path for row in tree['rows']) for tree in trees):
+        raise Rejected('READ_UNIT_PATH_NOT_VERIFIED', 'The tree capture for the requested unit is incomplete')
+    matching = [row for tree in trees if tree.get('complete') for row in tree['rows']
+                if row.get('path') == path]
+    if len(matching) != 1 or not matching[0].get('current'):
+        raise Rejected('READ_UNIT_PATH_NOT_VERIFIED', 'The exact requested unit is not uniquely selected; no budget bind')
+
+
+def is_unique_budget(capture):
+    return sum(BUDGET_HEADERS <= set(model['headers']) and model.get('complete')
+               for model in capture['tables']) == 1
+
+
+def navigate_unit_budget(bridge, path):
+    """Go through the exact tree before locating the budget tab. Never acquires write readiness."""
+    tree = bridge.call('read.navigate', expected_target=dict(unit_path=path, tab='', ribbon=''))
+    capture = bridge.call('inspect', timeout=30)
+    if tree.get('selected_path') != path or not tree.get('application_selection_changed'):
+        raise Rejected('READ_UNIT_PATH_NOT_VERIFIED', 'The native tree selection was not verified')
+    verify_selected_unit(capture, path)
+    if not is_unique_budget(capture):
+        tabs = capture.get('navigation_inventory', {}).get('tabs', [])
+        if sum(row.get('text') == '预算书' and row.get('enabled') is True for row in tabs) != 1:
+            raise Rejected('READ_UNIT_BUDGET_TAB_NOT_UNIQUE',
+                           'The unit is selected but the budget tab is unavailable or ambiguous; do not bind')
+        tab = bridge.call('read.navigate', expected_target=dict(unit_path=[], tab='预算书', ribbon=''))
+        if tab.get('selected_tab') != '预算书':
+            raise Rejected('READ_UNIT_BUDGET_TAB_NOT_VERIFIED', 'The native budget tab was not verified')
+        capture = bridge.call('inspect', timeout=30)
+        verify_selected_unit(capture, path)
+        if not is_unique_budget(capture):
+            raise Rejected('READ_VIEW_SCHEMA_UNSUPPORTED', 'Selected unit has no unique verified budget table; do not bind')
+    return dict(selected_path=path, selected_tab='预算书', application_selection_changed=True), capture
+
+
+def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None, unit_budget=None):
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256):
         raise Rejected('DISK_DIGEST_INVALID', 'Expected SHA256 must contain 64 hex characters')
-    if sum(bool(x) for x in (unit_path, tab, ribbon)) > 1:
+    if sum(bool(x) for x in (unit_path, tab, ribbon, unit_budget)) > 1:
         raise Rejected('READ_NAVIGATION_AMBIGUOUS', 'Select one navigation target per observed step')
+    if unit_budget is not None and (not 2 <= len(unit_budget) <= 12
+            or any(not isinstance(name, str) or not name.strip() or len(name) > 160
+                   or any(ord(c) < 32 for c in name) for name in unit_budget)):
+        raise Rejected('READ_UNIT_PATH_INVALID', 'Repeat --unit-budget for the exact project and each child level')
     path = workcopy.resolve(strict=True)
     if file_sha256(path) != expected_sha256.lower():
         raise Rejected('READ_FILE_CHANGED', 'Reviewed SHA256 mismatch')
@@ -102,9 +146,12 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     spec.loader.exec_module(module)
     bridge = module.NativeBridge()
     navigation = None
-    if unit_path or tab or ribbon:
-        navigation = bridge.call('read.navigate', expected_target=dict(unit_path=unit_path or [], tab=tab or '', ribbon=ribbon or ''))
-    capture = bridge.call('inspect', timeout=30)
+    if unit_budget:
+        navigation, capture = navigate_unit_budget(bridge, unit_budget)
+    else:
+        if unit_path or tab or ribbon:
+            navigation = bridge.call('read.navigate', expected_target=dict(unit_path=unit_path or [], tab=tab or '', ribbon=ribbon or ''))
+        capture = bridge.call('inspect', timeout=30)
     window_after, process_after = unique_window(desktop, profile, path)
     if (window_after != window or process_after['created_filetime'] != proc['created_filetime']
             or file_identity(path) != identity or file_sha256(path) != expected_sha256.lower()

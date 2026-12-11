@@ -15,6 +15,7 @@ from .native_delete import load_bridge, save_result
 from .native_runtime import _replace, displayed_quantity, find_section_path, normalize_quantity, render_transport
 from .native_worker_support import Ledger, RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, project_window_prefix, rows, table
 from .ports import SessionContext
+from .price_state import PriceStateChanged, require_unchanged
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 
@@ -195,6 +196,11 @@ def clone_quota(state, runtime_root, inspector, request):
                 result.update(status='native_quota_clone_readback_verified_not_saved', ipc_records=bridge.records)
                 save_result(store, result, 'readback_verified')
                 return result
+            except PriceStateChanged as exc:
+                result.update(error=str(exc), blocker='MATERIAL_PRICE_STATE_CHANGED',
+                              price_change=exc.detail, ipc_records=bridge.records)
+                save_result(store, result)
+                raise Rejected('MATERIAL_PRICE_STATE_CHANGED', str(exc)) from exc
             except (ArithmeticError, ValueError, KeyError, OSError, RuntimeError) as exc:
                 result.update(error=str(exc), ipc_records=bridge.records)
                 save_result(store, result)
@@ -295,6 +301,8 @@ def run_edits(bridge, intent, before, source, anchor, material, unit, variant):
         raise ValueError('Pasted main material does not match the source')
     renamed = dispatch('reuse.rename', {**target, 'resource': material, 'value': variant['material_name']})
     new_material = main_material(renamed, name=variant['material_name'])
+    require_unchanged(['resource_unit_price', 'resource_amount', 'resource_quantity_lock'],
+                      [material[i] for i in (8, 9, 10)], [new_material[i] for i in (8, 9, 10)])
     if (verify_edit(pasted, renamed, target) != target['quota'] or not new_material[0]
             or new_material[3:] != material[3:]):
         raise ValueError('Unexpected changes after renaming the main material')
@@ -311,6 +319,8 @@ def run_edits(bridge, intent, before, source, anchor, material, unit, variant):
     if quota[:4] != target['quota'][:4] or quota[4] != quantity or normalize_quantity(quota[6]) != shown:
         raise ValueError('Cloned quota quantity did not read back')
     material_after = main_material(final, name=variant['material_name'])
+    require_unchanged(['resource_unit_price', 'resource_quantity_lock'],
+                      [new_material[i] for i in (8, 10)], [material_after[i] for i in (8, 10)])
     if (material_after[:7] != new_material[:7] or material_after[8] != new_material[8]
             or material_after[10:] != new_material[10:]):
         raise ValueError('Quantity editing changed the main material identity or pricing basis')
