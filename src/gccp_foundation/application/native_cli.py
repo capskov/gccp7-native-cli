@@ -788,6 +788,17 @@ def main(argv=None):
     identity.add_argument('--query-status', action='store_true', help='Inspect the current native query window without writing')
     identity.add_argument('--close-query', action='store_true', help='Close one verified native query window and verify the budget')
     candidates.add_argument('--db', type=Path)
+    variables = sub.add_parser('quantity-variables', help='Read variables in the selected unit quantity detail view')
+    variables.add_argument('--workcopy', required=True, type=Path)
+    variables.add_argument('--expected-sha256', required=True)
+    variables.add_argument('--runtime-root', required=True, type=Path)
+    variables.add_argument('--unit-path', required=True, action='append')
+    variables.add_argument('--row-path')
+    variables.add_argument('--expression')
+    variables.add_argument('--reviewed-result')
+    variables.add_argument('--require-new-name', help='Check that a proposed variable name is unused; never writes')
+    variables.add_argument('--new-value', help='Plain positive decimal for the read-only creation preflight')
+    variables.add_argument('--reference-name', help='List candidate budget formulas that mention a variable')
     readonly = sub.add_parser('read-open', help='Observe a verified open GPB6/GPB7; never enables writes')
     readonly.add_argument('--workcopy', required=True, type=Path)
     readonly.add_argument('--expected-sha256', required=True)
@@ -1356,6 +1367,14 @@ def main(argv=None):
                 data = price_command(args.state, args.runtime_root, args.project_id, operation='apply',
                                      command_id=args.command_id, items=items, assistant_root=args.assistant_root, native_direct=args.native_direct,
                                      check_only='select' if args.select_only else args.check_only)
+        elif args.command == 'quantity-variables':
+            from .native_quantity_variables import read_quantity_variables
+            data = read_quantity_variables(
+                args.workcopy, args.expected_sha256, args.runtime_root, args.unit_path,
+                row_path=args.row_path, expression=args.expression, reviewed_result=args.reviewed_result,
+                require_new_name=args.require_new_name, new_value=args.new_value,
+                reference_name=args.reference_name,
+            )
         elif args.command == 'read-open':
             from .native_readonly import read_open
             data = read_open(args.workcopy, args.expected_sha256, args.runtime_root,

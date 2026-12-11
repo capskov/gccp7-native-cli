@@ -1,5 +1,8 @@
 # Agent 命令地图
 
+[工程量变量操作及 CLI 读回](quantity-variables.md)
+
+
 **0.3.3已验证范围：数字自然量入口可用；`quota-formula`及`quota-supplement --fee-components`均在派发前禁用。补项先以零价插入，再用已验证的`material-edit --field quota-price`填单价。原生单价分摊确认按原命令续接，不重复设置。**
 
 故障事实、恢复边界与尚未验收项见[数量与定位复盘](incident-quantity-selection.md)。

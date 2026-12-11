@@ -8,6 +8,7 @@ import uuid
 from zipfile import ZipFile, BadZipFile
 import configparser
 import re
+from time import perf_counter_ns
 
 from .native_cli import Rejected
 from .native_build import TEMPLATES, profile_path, compile_bridge
@@ -113,6 +114,16 @@ def navigate_unit_budget(bridge, path):
 
 
 def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None, unit_budget=None):
+    started = perf_counter_ns()
+    previous = started
+    timing = {}
+
+    def stage(label):
+        nonlocal previous
+        now = perf_counter_ns()
+        timing[label] = round((now - previous) / 1_000_000, 2)
+        previous = now
+
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256):
         raise Rejected('DISK_DIGEST_INVALID', 'Expected SHA256 must contain 64 hex characters')
     if sum(bool(x) for x in (unit_path, tab, ribbon, unit_budget)) > 1:
@@ -133,6 +144,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     identity = file_identity(path)
     ctx = SessionContext('readonly.' + uuid.uuid4().hex, 'session.' + uuid.uuid4().hex,
                          proc['pid'], proc['created_filetime'], window['hwnd'], identity, profile.profile_id)
+    stage('file_host_identity')
     directory = runtime_root.resolve() / ('read-' + uuid.uuid4().hex)
     directory.mkdir(parents=True)
     files = render_transport(TEMPLATES, directory, 'read-' + uuid.uuid4().hex,
@@ -145,6 +157,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     bridge = module.NativeBridge()
+    stage('bridge_prepare')
     navigation = None
     if unit_budget:
         navigation, capture = navigate_unit_budget(bridge, unit_budget)
@@ -152,6 +165,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
         if unit_path or tab or ribbon:
             navigation = bridge.call('read.navigate', expected_target=dict(unit_path=unit_path or [], tab=tab or '', ribbon=ribbon or ''))
         capture = bridge.call('inspect', timeout=30)
+    stage('view_navigation_and_snapshot')
     window_after, process_after = unique_window(desktop, profile, path)
     if (window_after != window or process_after['created_filetime'] != proc['created_filetime']
             or file_identity(path) != identity or file_sha256(path) != expected_sha256.lower()
@@ -163,6 +177,8 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     validate_view_schema(tab, capture)
     inventories = capture.get('navigation_inventory', {})
     schemas = [t['headers'] for t in capture['tables']]
+    stage('identity_and_schema_readback')
+    timing['total'] = round((previous - started) / 1_000_000, 2)
     return dict(document=str(path), sha256=expected_sha256.lower(), file_id=identity, format=fmt,
                 live_context=dict(labels=inventories.get('labels', []), schemas=schemas,
                                   library_source='live labels; profile library is not project authority'),
@@ -170,4 +186,5 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
                 capabilities=dict(read=True, table_count=len(schemas), budget=any('工程量表达式' in h for h in schemas),
                                   navigate=['exact tree path', 'unique tab text', 'pinned ribbon page title'], write=False,
                                   unsupported='Unknown hosts/formats; unnamed, ambiguous or unavailable views'),
-                navigation=navigation, capture=capture, ipc_records=bridge.records, business_dispatches=0)
+                navigation=navigation, capture=capture, ipc_records=bridge.records,
+                timing_ms=timing, business_dispatches=0)

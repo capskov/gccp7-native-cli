@@ -17,6 +17,7 @@ description: 当用户说“用 CLI 操作”“原生桥”“中间桥”，�
 
 `quota-run --quantity`及`quota-quantity --value`写预算公式栏；当前CLI数字参数尚不接受原算式字符串，软件原式保留于计量依据，不能声称已通过CLI输入原式。`--expected`传旧公式而非旧显示量。资源`content`是定额含量；补项`quota-supplement --quantity`走补充子目表单，均与普通定额公式栏不同。
 
+**工程量变量：**在目标单位工程的「预算书 → 工程量明细」右侧白色自定义区新增变量，不修改系统或已有变量。输入原自然量乘系数，初值取 1，回读量价一致再调整；不同单位工程不假定共享。CLI 用 `quantity-variables --reference-name` 查找当前预算中的引用、用 `--require-new-name` 确认无重名并核回读；它不代写变量和表达式。详见随包文档 `references/docs/quantity-variables.md`。只调人工或机具时走资源换算，不乘整条工程量。
 首次加载时向用户说明本技能对应 GCCP7 原生桥 CLI 0.3.4，并用实际执行的 gccp --version 核对，出现版本差异时明确说明。
 
 ## 首次接手

@@ -8,10 +8,11 @@ from .native_cli import Rejected
 from .native_runtime import normalize_quantity
 
 
-def review_expression(expression, reviewed_result):
+def review_expression(expression, reviewed_result, *, variables=None):
+    grammar = r'[0-9A-Z.+*/() -]+' if variables else r'[0-9.+*/() -]+'
     result = normalize_quantity(reviewed_result)
     if (not isinstance(expression, str) or expression != expression.strip()
-            or not 1 <= len(expression) <= 160 or not re.fullmatch(r'[0-9.+*/() -]+', expression)):
+            or not 1 <= len(expression) <= 160 or not re.fullmatch(grammar, expression)):
         raise Rejected('QUANTITY_EXPRESSION_INVALID', 'Use bounded ASCII numbers, + - * / and parentheses only')
     try:
         tree = ast.parse(expression, mode='eval')
@@ -28,6 +29,8 @@ def review_expression(expression, reviewed_result):
             if not text or len(text) > 16 or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', text):
                 raise ValueError('Plain decimal constants required')
             value = Fraction(Decimal(text))
+        elif isinstance(node, ast.Name) and variables and node.id in variables:
+            value = Fraction(Decimal(normalize_quantity(variables[node.id])))
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             value = visit(node.operand, depth + 1)
             if isinstance(node.op, ast.USub):
@@ -50,4 +53,4 @@ def review_expression(expression, reviewed_result):
         raise Rejected('QUANTITY_EXPRESSION_INVALID', str(exc)) from exc
     if value != Fraction(Decimal(result)):
         raise Rejected('QUANTITY_EXPRESSION_RESULT_MISMATCH', 'Expression must equal the independently reviewed natural quantity')
-    return dict(expression=expression, evaluated_quantity=result, grammar='arithmetic-v1')
+    return dict(expression=expression, evaluated_quantity=result, grammar='variables-v1' if variables else 'arithmetic-v1')
