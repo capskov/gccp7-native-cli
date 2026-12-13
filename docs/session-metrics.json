@@ -1,0 +1,162 @@
+{
+  "candidate": "0.3.6+audit.20261213.3",
+  "base": "5f032f9",
+  "wheel_sha256": "35572aa6806aa01285861ccf0f9ed65d0ab4f440f5deaeb159ed10a69eeb1757",
+  "same_version_read": {
+    "separate_ms": [
+      4182.75,
+      4230.37,
+      4162.32,
+      4442.76
+    ],
+    "session_ms": [
+      4296.16,
+      1020.3,
+      1032.62,
+      1028.91
+    ],
+    "separate_total_ms": 17018.2,
+    "session_total_ms": 7377.99,
+    "reduction_pct": 56.65,
+    "warm_median_ms": 1028.91,
+    "verified_full_tables": 8,
+    "nonforeground_samples": 16
+  },
+  "cross_version_read": {
+    "previous_separate_ms": [
+      4444,
+      4712,
+      4711,
+      4415
+    ],
+    "candidate_session_ms": [
+      4299.95,
+      1041.19,
+      1033.01,
+      1007.53
+    ]
+  },
+  "session_request_ms": {
+    "final-path": 1.81,
+    "final-code": 2.2,
+    "final-unit": 1749.88,
+    "forward-diff": 1002.62,
+    "reverse-diff": 1017.77
+  },
+  "eight_rows": {
+    "single_total_ms": 51344,
+    "previous_batch_ms": 18297,
+    "previous_calls": {
+      "inspect": 9,
+      "quantity.check-batch": 1,
+      "material.edit": 8
+    },
+    "batch_ms": 13801,
+    "reduction_vs_single_pct": 73.12,
+    "reduction_vs_batch_pct": 24.57,
+    "separate_preview_ms": 4309,
+    "audit_ms": 605,
+    "restore_audit_ms": 590
+  },
+  "batches": [
+    {
+      "name": "s3-three",
+      "matched_steps": 3,
+      "wall_ms": 8156,
+      "operations": {
+        "material.edit": 3,
+        "quantity.check-batch": 1,
+        "inspect": 1
+      },
+      "preparation_ms": 2671,
+      "preflight_ms": 1148,
+      "step_ms": [
+        1074,
+        1075,
+        1803
+      ]
+    },
+    {
+      "name": "s3-three-restore",
+      "matched_steps": 3,
+      "wall_ms": 8221,
+      "operations": {
+        "quantity.check-batch": 1,
+        "material.edit": 3,
+        "inspect": 1
+      },
+      "preparation_ms": 2745,
+      "preflight_ms": 1161,
+      "step_ms": [
+        1068,
+        1081,
+        1786
+      ]
+    },
+    {
+      "name": "s3-eight",
+      "matched_steps": 8,
+      "wall_ms": 13801,
+      "operations": {
+        "material.edit": 8,
+        "quantity.check-batch": 1,
+        "inspect": 1
+      },
+      "preparation_ms": 2732,
+      "preflight_ms": 1164,
+      "step_ms": [
+        1105,
+        1096,
+        1097,
+        1080,
+        1082,
+        1112,
+        1096,
+        1832
+      ]
+    },
+    {
+      "name": "s3-eight-restore",
+      "matched_steps": 8,
+      "wall_ms": 13791,
+      "operations": {
+        "inspect": 1,
+        "material.edit": 8,
+        "quantity.check-batch": 1
+      },
+      "preparation_ms": 2691,
+      "preflight_ms": 1209,
+      "step_ms": [
+        1089,
+        1092,
+        1098,
+        1090,
+        1100,
+        1094,
+        1088,
+        1836
+      ]
+    }
+  ],
+  "changed_cells_each_way": {
+    "合价": 26,
+    "工程量表达式": 8,
+    "工程量": 24
+  },
+  "snapshot_rows": [
+    152,
+    3
+  ],
+  "restored_tables_exact": true,
+  "before_and_after_restore_budget_sha256": "ca9b318ad4d2e3865847d4a342b0ffc6f7622a3f937d7da284881bfa68b34fd4",
+  "modified_budget_sha256": "fbb03a5e3964463e48e269e941d86e5ec30acd5095f3d92c9ff4911c20aa905d",
+  "project_sha256": {
+    "before": "09f9a32a0d37caa3cb22aea27617b3da3e49b555c3ddbaaab236a0fff9297609",
+    "after_native_save": "3a79e2d1042bc551cf48ac238628caa988a3224964ea454cb052c89484746aff",
+    "after_later_file_change": "f3f320d54d5b3219ab26d07299b31afdf5a3d0631a9adc06d2a73517b28a4f5d"
+  },
+  "verified_commands": 27,
+  "armed_unknown": 0,
+  "replay_dispatches": 0,
+  "explicit_saves": 1
+}

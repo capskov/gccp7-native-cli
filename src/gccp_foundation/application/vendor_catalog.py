@@ -138,6 +138,42 @@ def vendor_entry(library_root, vendor_id):
             'index_sha256': result['index_sha256'], 'trades_sha256': result['trades_sha256']}
 
 
+def candidate_groups(ids):
+    """Resolve in caller order and combine related codes without losing other trades."""
+    if (not 1 <= len(ids) <= 20 or any(type(i) is not int or i < 1 for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise Rejected('VENDOR_LIST_INVALID', 'Provide 1-20 distinct positive vendor IDs')
+    meta, entries = bundled_index()
+    wanted = set(ids)
+    found = {}
+    for entry in entries:
+        key = entry['vendor_id']
+        if key in wanted:
+            if key in found:
+                raise Rejected('VENDOR_LIST_INVALID', f'Duplicate vendor ID {key} in index')
+            found[key] = {**entry, **{k: meta[k] for k in ('library','source','index_sha256','trades_sha256')}}
+    if wanted - found.keys():
+        raise Rejected('VENDOR_ENTRY_NOT_FOUND', f'Missing vendor IDs: {sorted(wanted - found.keys())}')
+    vendors = [found[i] for i in ids]
+    codes = list(dict.fromkeys(v['code'] for v in vendors))
+    # Substring search includes 13-19 for 3-19. Keep the whole indexed
+    # result well within one view, and require all trades for each target.
+    groups = {}
+    for code in codes:
+        term = code
+        for length in range(4, len(code)):
+            prefix = code[:length]
+            if (sum(c.startswith(prefix) for c in codes) > 1
+                    and sum(prefix in e['code'] for e in entries) <= 120):
+                term = prefix
+                break
+        groups.setdefault(term, {})[code] = sorted(
+            [e['name'], e['specialty']] for e in entries if e['code'] == code)
+    if len(groups) > 12:
+        raise Rejected('VENDOR_LIST_INVALID', 'Split this list into at most 12 searches per batch')
+    return vendors, groups
+
+
 def match_live_entry(entry, lookup_result):
     if lookup_result['library'] != entry['library']:
         raise Rejected('VENDOR_LIBRARY_MISMATCH', 'The active GCCP library differs from the vendor index')

@@ -18,12 +18,30 @@ from .ports import SessionContext
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 
-def save_project(state, runtime_root, project_id, command_id, timeout, *, check_only=False, price_summary=False):
+def checked_snapshot(capture, ctx, *, preflight=False):
+    if (capture.get('status') != 'observed' or capture.get('pid') != ctx.pid
+            or capture.get('created_filetime') != ctx.created_filetime
+            or capture.get('business_dispatches') != 0 or capture.get('callback_on_app_thread') is not True
+            or capture.get('active_menu_actions') or not capture.get('tables')
+            or (preflight and (capture.get('enabled_save_action_count') != 1
+                               or capture.get('save_action_name') != 'ToolbarSave'))):
+        raise Rejected('SAVE_CAPTURE_INVALID', 'Expected a verified project capture and unique Save action')
+
+
+def save_project(state, runtime_root, project_id, command_id, timeout, *, check_only=False, price_summary=False,
+                 after_batch=None, after_section=None):
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', command_id):
         raise Rejected('IDENTIFIER_INVALID', 'Provide a bounded command ID')
     timeout = save_timeout_seconds(timeout)
+    if after_batch is not None and (price_summary or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,92}', after_batch)):
+        raise Rejected('SAVE_BATCH_INVALID', 'Provide one verified budget batch id')
+    binding = dict(after_batch=after_batch) if after_batch else {}
+    if after_section is not None:
+        if price_summary or after_batch is not None or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,92}', after_section):
+            raise Rejected('SAVE_SECTION_INVALID', 'Require one completed insertion batch and the same budget')
+        binding = dict(after_section=after_section)
     signature = digest(dict(operation='project-save', project_id=project_id, command_id=command_id,
-                            **({'price_summary': True} if price_summary else {})))
+                            **binding, **({'price_summary': True} if price_summary else {})))
     if price_summary:
         from .native_price import indexed_summary
 
@@ -60,18 +78,30 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
                 (directory / filename).write_text(content, encoding='utf-8', newline='\n')
             compile_bridge(directory)
             bridge = load_bridge(directory)
-            before = bridge.call('inspect', timeout=25)
+            before = bridge.call('save.check', timeout=25)
+            checked_snapshot(before, ctx, preflight=True)
             rows = snapshot(before)
-            bridge.call('save.check', timeout=25)
+            if after_batch:
+                from .native_quantity_batch import audit_quantity_batch
+                audit = audit_quantity_batch(state, project_id, after_batch, dict(status='ok', data=before))
+                if (audit.get('status') != 'quantity_evidence_verified' or not audit.get('projection_sha256')
+                        or file_sha256(path) != audit['disk_sha256']):
+                    raise Rejected('SAVE_BATCH_CHANGED', 'Require the projected batch, original disk and verified budget')
+                manager.inspect_saved_open_identity(ctx, audit['disk_sha256'])
+            if after_section:
+                from .native_section_run import check_section_save
+                audit = check_section_save(store, manager, ctx, before, after_section)
             if check_only:
-                return dict(status='checked', save_dispatches=0, **{count_key: len(rows)})
+                return dict(status='checked', save_dispatches=0, **binding, **{count_key: len(rows)})
             manager.validate_session(ctx)
             original_hash = file_sha256(path)
+            if (after_batch or after_section) and original_hash != audit['disk_sha256']:
+                raise Rejected('SAVE_BATCH_CHANGED', 'Disk changed after batch verification')
             intent = 'intent.' + uuid.uuid4().hex
             proof = store.put_evidence(project_id, ctx.session_id, 'native_project_save_preflight',
-                                       dict(capture=before, sha256=original_hash, intent_id=intent))
+                dict(capture=before, sha256=original_hash, intent_id=intent, **binding))
             result = dict(command_id=command_id, status='armed_unknown', runtime=str(directory),
-                          preflight_evidence_id=proof)
+                          preflight_evidence_id=proof, **binding)
             with store._transaction():
                 store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
                                  (command_id, project_id, signature, 'armed_unknown',
@@ -82,8 +112,11 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
                     raise ValueError('Save dispatch acknowledgement missing')
                 result.update(save_dispatches=1, ipc_records=bridge.records)
                 save_result(store, result)
-                saved_hash = wait_for_saved_workcopy(path, original_hash, timeout=timeout)
+                waiting = time.perf_counter()
+                saved_hash = wait_for_saved_workcopy(path, original_hash, timeout=timeout, early_detection=True)
+                result['disk_wait_ms'] = round((time.perf_counter()-waiting)*1000)
                 after = bridge.call('inspect', timeout=30)
+                checked_snapshot(after, ctx)
                 if snapshot(after) != rows or file_sha256(path) != saved_hash:
                     raise ValueError('The saved file or open budget changed during verification')
                 manager.reconcile_open_native_save(ctx, saved_hash)

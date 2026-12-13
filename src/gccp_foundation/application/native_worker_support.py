@@ -38,10 +38,11 @@ def project_window_prefix(path):
     return f"{path.stem} - {path.parent.as_posix()} - "
 
 
-def wait_for_saved_workcopy(path, before_sha256, *, timeout=300, poll_interval=4):
+def wait_for_saved_workcopy(path, before_sha256, *, timeout=300, poll_interval=4, early_detection=False):
     """Wait for a changed, stable GPB7 without sending any application requests."""
     deadline = time.monotonic() + timeout
     previous = None
+    delay = min(0.25, poll_interval) if early_detection else poll_interval
     while time.monotonic() < deadline:
         try:
             current = file_sha256(path)
@@ -51,7 +52,11 @@ def wait_for_saved_workcopy(path, before_sha256, *, timeout=300, poll_interval=4
                 if complete and file_sha256(path) == current:
                     return current
             previous = current
+            if current != before_sha256:
+                # Keep the full stabilization interval between changed-file observations.
+                delay = poll_interval
         except (OSError, zipfile.BadZipFile, EOFError):
             previous = None
-        time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(delay * 2, poll_interval)
     raise TimeoutError("Native Save has no stable file evidence; inspect the existing attempt without replay")

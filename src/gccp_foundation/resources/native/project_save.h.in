@@ -1,4 +1,5 @@
 #include <QAction>
+#define GCCP_CHECK_SAVE
 
 static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &error) {
     const auto op = req["operation"].toString();

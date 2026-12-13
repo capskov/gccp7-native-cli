@@ -1,5 +1,11 @@
 # 只读诊断和命令恢复
 
+遇到 [批量改量](quantity-batch.md) 中断时，先查父命令的 `result.verified`、`result.active_command_id` 和 `child_phases`。父命令保留中断时记录，后续以各子命令实时状态为准。原子命令处于 `armed_unknown` 时只核对这一行，不能重复派发整批或该行。核对完成后重新读取当前预算，仅将仍未处理且再次审核的行纳入新批次。
+
+多单位读取遇到 `READ_UNIT_BATCH_INVALID` 或 `READ_UNIT_PATH_INVALID` 时，检查路径数量、重复项、层级和空名称。原生导航失败时看 `READ_UNIT_OBSERVATION_FAILED` 的序号和运行目录。中断不保证回到原选区，需重新核对当前单位。
+
+直载核销需要同一命令、意图、进程、目标整行、价格、来源和请求随机号。原运行目录中应保留客户端记录、`build/*.native.intent` 和对应原生结果。文件缺失或不一致时保留未决命令，不补造文件，不重发。只在原助手选择证据完整、整批暂存值符合且确认尚未发出时使用 `price-reconcile --confirm-staged`。直载不走助手确认。已记录确认意图时先只读核对，不能再次点击确认。
+
 运行 `gccp doctor` 核对工具链、系统与目标软件指纹。它不加载原生桥。绑定后可运行 `gccp native-inspect --runtime <inspector/runtime.json>` 读取模型。一个观察器只对应一个进程和工程，达到读取次数上限时用同一账本重新绑定。操作前检查真实工程和对话框。
 
 超时或进程退出后，先执行 `gccp command-status --state <原目录> --command-id <原命令号>`，用只读预算核对后交操作者判断。若已有完整保存证据，套项可用 `command-reconcile` 核对原运行清单与原请求。已记录派发回执的临时删除或永久删除确认之后可用 `quota-delete-reconcile` 做只读验证。结果未决时不得换命令号重发。

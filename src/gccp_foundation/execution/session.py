@@ -231,6 +231,7 @@ class SessionManager:
                 'native_section_rename_verified_not_saved': 'native_material_edit_readback',
                 'native_material_edit_verified_not_saved': 'native_material_edit_readback',
                 'native_quota_quantity_verified_not_saved': 'native_material_edit_readback',
+                'native_quantity_batch_verified_not_saved': 'native_material_edit_readback',
                 'native_project_save_verified': 'native_project_save_readback',
                 'native_price_verified_not_saved': 'native_price_readback',
                 'native_price_batch_verified_not_saved': 'native_price_readback',

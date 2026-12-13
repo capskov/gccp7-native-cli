@@ -72,7 +72,14 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
             if(chosen->currentIndex()!=index){error="readonly_tab_navigation_unverified";return false;}
             out["selected_tab"]=tab;
         }
-        out["application_selection_changed"]=true;return true;
+        out["application_selection_changed"]=true;
+        const bool compareView=target["compare_view"].toBool();
+        if(!compareView && (path.isEmpty() || !target["compare_budget"].toBool()))return true;
+        if(QApplication::activeModalWidget() || QApplication::activePopupWidget()){
+            error="readonly_dialog_active";return false;
+        }
+        if(compareView)out["estimate_snapshot"]=true;
+        else out["unit_budget_snapshot"]=true;
     }
     QJsonArray tabs,trees,labels,buttons,actions,widgets,ribbon;QSet<QAction*> seenActions;
     for(auto w:QApplication::allWidgets()){

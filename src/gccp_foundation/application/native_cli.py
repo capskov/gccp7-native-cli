@@ -167,10 +167,13 @@ def require_quota_execution_scope(parent_sections, *, selected_anchor=False, sav
                        'Section-path execution requires the explicitly selected anchor and no-save mode')
 
 
-def execute(state, catalog_path, runtime_path, request):
+def execute(state, catalog_path, runtime_path, request, *, section_plan=None):
     config, worker = runtime_config(runtime_path)
     if request != config['approved_request']:
         raise Rejected('REQUEST_NOT_REVIEWED', 'Request differs from the reviewed native runtime contract')
+    if ('section_guard' in request or section_plan is not None) and (
+            not section_plan or request.get('section_guard',{}).get('plan_sha256') != section_plan):
+        raise Rejected('SECTION_PLAN_INVALID', 'A section step cannot be dispatched separately')
     selected_anchor = request.get('selected_anchor') is True
     require_quota_execution_scope(request.get('parent_sections'), selected_anchor=selected_anchor,
                                   save=request.get('save', True))
@@ -219,6 +222,20 @@ def execute(state, catalog_path, runtime_path, request):
                                     (request['project_id'],)).fetchone()
             if busy:
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'An unresolved CLI command owns this project: ' + busy['command_id'])
+            if 'candidate_evidence' in request:
+                from .native_lookup import evidence_candidate
+                from .vendor_catalog import vendor_entry
+                vendor = vendor_entry(None, request['vendor_entry']['vendor_id'])
+                unit, _ = evidence_candidate(store, request['project_id'], request['candidate_evidence'], vendor)
+                if (vendor != request['vendor_entry'] or unit != identity['unit']
+                        or any(vendor[k] != identity[k] for k in ('code','name','specialty'))):
+                    raise Rejected('CANDIDATE_EVIDENCE_MISMATCH', 'Prepared candidate differs from batch evidence')
+            if section_plan:
+                parent = store.db.execute("SELECT result FROM native_cli_commands WHERE command_id=? AND "
+                                          "project_id=? AND phase='batch_progress' AND request_digest=?",
+                                          (request['section_guard']['parent'],request['project_id'],section_plan)).fetchone()
+                if not parent or json.loads(parent['result'])['active_command_id'] != request['command_id']:
+                    raise Rejected('SECTION_PLAN_INVALID', 'This section step is not active')
             store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,NULL,?)',
                 (request['command_id'], request['project_id'], digest(request), 'armed_unknown', int(time.time()*1000)))
         # No shell, automatic retries, alternate GUI route, or process launch for GCCP.
@@ -249,12 +266,79 @@ def execute(state, catalog_path, runtime_path, request):
                       native_channel=config['channel'], reopen_verified=False)
         if 'vendor_entry' in request:
             result['vendor_entry'] = request['vendor_entry']
+        if 'candidate_evidence' in request:
+            result['candidate_evidence'] = request['candidate_evidence']
+        if section_plan:
+            result['section_plan_sha256'] = section_plan
         with store._transaction():
             store.db.execute("UPDATE native_cli_commands SET phase='readback_verified',result=? WHERE command_id=?",
                 (encoded(result), request['command_id']))
         return result
     finally:
         store.close()
+
+
+def run_section(args):
+    """Drive only the existing one-command worker. Never resubmit a partial run."""
+    from contextlib import closing, ExitStack
+    from .native_build import batch_headers
+    from .native_runtime import prepare_entry
+    from .native_section_run import checked_step, prepare_section, section_summary, verify_live, view_key
+    with closing(Ledger(args.state)) as store, ExitStack() as build:
+        initialize_commands(store)
+        plan, capture, manager, ctx = prepare_section(store,args)
+        signature = digest(plan)
+        if args.command == 'runtime-prepare':
+            return dict(plan=plan,plan_sha256=signature,business_dispatches=0,save_dispatches=0)
+        if args.review_sha256 != signature:
+            raise Rejected('SECTION_REVIEW_CHANGED', 'Recheck the section plan, current budget and approved SHA256')
+        headers = build.enter_context(batch_headers()) if len(plan['items'])>1 else None
+        parent = plan['command_id']
+        proof = store.put_evidence(args.project_id,ctx.session_id,'section_insert_plan',dict(plan=plan,capture=capture))
+        batch = dict(kind='section_insert',command_id=parent,project_id=args.project_id,
+                     status='section_insert_incomplete',plan_evidence_id=proof,plan_sha256=signature,
+                     child_ids=[item['command_id'] for item in plan['items']],verified=[],save_dispatches=0)
+        resources = []
+        for index,item in enumerate(plan['items']):
+            key = item['command_id']
+            guard = dict(plan['scope'],parent=parent,plan_sha256=signature,view=view_key(capture))
+            batch['active_command_id'] = key
+            try:
+                verify_live(manager,ctx,guard,capture)
+                if not index:
+                    with store._transaction():
+                        store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
+                                         (parent,args.project_id,signature,'batch_progress',encoded(batch),int(time.time()*1000)))
+                manifest, _, request = prepare_entry(None,args.state,args.inspector,args.project_id,None,
+                    item['quantity'],key,None,args.runtime_root,parent_sections=item['section'],save=False,
+                    selected_anchor=True,navigate_anchor=True,vendor_id=item['vendor_id'],
+                    expect_unit=item['candidate']['unit'],item_label=item['item_label'],
+                    candidate_evidence=plan['candidate_evidence'],
+                    section_step=dict(guard=guard,capture=capture,headers=headers))
+                result = execute(args.state,None,manifest,request,section_plan=signature)
+                if result.get('receipt_only'):
+                    raise Rejected('COMMAND_ALREADY_RECORDED', 'Unexpected historical receipt')
+                step, capture, detail = checked_step(store,plan,item,guard['view']['budget_sha256'])
+                verify_live(manager,ctx,dict(guard,view=dict(guard['view'],budget_sha256=step['after_sha256'])),capture)
+                batch['verified'].append(step)
+                resources.append(detail)
+                done = index+1 == len(plan['items'])
+                batch['active_command_id'] = None if done else batch['child_ids'][index+1]
+                if done:
+                    batch.update(section_summary(batch['verified'],resources),
+                                 status='native_section_insert_verified_not_saved',budget_sha256=step['after_sha256'],
+                                 evidence_id=step['evidence_id'])
+                with store._transaction():
+                    updated = store.db.execute("UPDATE native_cli_commands SET phase=?,result=? WHERE command_id=? "
+                        "AND request_digest=? AND phase='batch_progress'",
+                        ('readback_verified' if done else 'batch_progress',encoded(batch),parent,signature))
+                    if updated.rowcount != 1:
+                        raise Rejected('COMMAND_CHANGED','Parent command changed during execution')
+            except (ValueError,TypeError,KeyError,IndexError,ArithmeticError,OSError,RuntimeError,
+                    sqlite3.Error,subprocess.SubprocessError) as exc:
+                raise Rejected('SECTION_RUN_STOPPED', f'Stopped at {key}. Check command-status for {parent} and '
+                               f'{key}. Do not replay. {exc}') from exc
+        return batch
 
 
 def reconcile_pre_dispatch_stop(store, worker, request, original, result, *, candidate_stop=False):
@@ -651,7 +735,8 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
             return reconcile_rounded_quantity(store, worker, config, request, result, scale_assertion=True)
         if (config.get('selected_anchor_contract') == 1 and result.get('command_id') == request['command_id']
                 and result.get('save_dispatches') == 0 and result.get('error') in (
-                    'Native request blocked: candidate_model_not_unique', 'Native request blocked: candidate_row_bound_rejected')):
+                    'Native request blocked: candidate_model_not_unique', 'Native request blocked: candidate_row_bound_rejected',
+                    'Native request blocked: candidate_unit_changed')):
             from .native_worker_support import execution_lock
             project = store.db.execute('SELECT file_id FROM projects WHERE project_id=?', (request['project_id'],)).fetchone()
             with execution_lock(store.root, project['file_id']):
@@ -739,11 +824,8 @@ def price_package_paths(args, *, copy_to=None):
     return args.package, args.association
 
 
-def main(argv=None):
-    # JSON wire encoding is UTF-8 even when a Windows console defaults to GBK.
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8')
-    parser = JsonArgumentParser(description='GCCP7 Native CLI for Beijing 2025 estimate quota operations')
+def build_parser(prog=None):
+    parser = JsonArgumentParser(prog=prog, description='GCCP7 Native CLI for Beijing 2025 estimate quota operations')
     parser.add_argument('--version', action='version', version=f'gccp7-native-cli {__version__}')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor', help='Check the local version and toolchain without loading GCCP')
@@ -784,6 +866,7 @@ def main(argv=None):
     identity = candidates.add_mutually_exclusive_group(required=True)
     identity.add_argument('--code')
     identity.add_argument('--vendor-id', type=int, help='Use an ID from the bundled Beijing 2025 export')
+    identity.add_argument('--vendor-ids', type=int, nargs='+', help='Verify 1-20 IDs (up to 12 searches) in one query window')
     identity.add_argument('--entry-id', type=int, help='Use a reviewed SQLite entry as the lookup starting point')
     identity.add_argument('--query-status', action='store_true', help='Inspect the current native query window without writing')
     identity.add_argument('--close-query', action='store_true', help='Close one verified native query window and verify the budget')
@@ -799,14 +882,51 @@ def main(argv=None):
     variables.add_argument('--require-new-name', help='Check that a proposed variable name is unused; never writes')
     variables.add_argument('--new-value', help='Plain positive decimal for the read-only creation preflight')
     variables.add_argument('--reference-name', help='List candidate budget formulas that mention a variable')
+    template = sub.add_parser('template-plan', help='Compile unit targets and compare template strategies offline')
+    template.add_argument('--estimate', type=Path, required=True, help='Full estimate review before this stage')
+    source = template.add_mutually_exclusive_group(required=True)
+    source.add_argument('--draft', action='store_true', help='Collect unambiguous ordinary quota identities')
+    source.add_argument('--request', type=Path, help='Reviewed target units and quantities')
+    export = template.add_mutually_exclusive_group()
+    export.add_argument('--emit-plan', action='store_true', help='Export only the next reviewed quantity batch')
+    export.add_argument('--emit-section-items', action='store_true', help='Export the reviewed first insertion batch for live candidate checks')
+    template.add_argument('--snapshot', type=Path, help='Fresh inspection of the next unit')
+    template.add_argument('--review-sha256')
+    template.add_argument('--expected-sha256')
+    template.add_argument('--project-id')
+    template.add_argument('--after-estimate', type=Path, help='Full estimate after the first planned phase')
+    template.add_argument('--after-command', help='Completed quantity or section batch to verify, never replay')
+    template.add_argument('--state', type=Path, help='Read the original ledger for phase verification')
+    report = sub.add_parser('estimate-report', help='Verify and summarize a local estimate review without opening GCCP')
+    report.add_argument('--snapshot', type=Path, required=True)
+    report.add_argument('--compare-with', type=Path, metavar='PRIOR_REVIEW')
+    report.add_argument('--template-review', action='store_true',
+                        help='Trace priced main materials and compare template prices and fee settings offline')
+    report.add_argument('--state', type=Path, help='Original read-only evidence ledger')
+    receipt = report.add_mutually_exclusive_group()
+    receipt.add_argument('--batch-id', help='Re-audit a completed projected quantity batch')
+    receipt.add_argument('--section-id', help='Match verified insertions to the budget and resource summary')
+    report.add_argument('--reviewed-plan', type=Path)
+    report.add_argument('--plan-snapshot', type=Path, help='Exact native-inspect snapshot used to create the plan')
+    report.add_argument('--price-period', metavar='YYYY-MM', help='Optional reviewed reference month for source screening')
     readonly = sub.add_parser('read-open', help='Observe a verified open GPB6/GPB7; never enables writes')
     readonly.add_argument('--workcopy', required=True, type=Path)
     readonly.add_argument('--expected-sha256', required=True)
     readonly.add_argument('--runtime-root', required=True, type=Path)
     navigation = readonly.add_mutually_exclusive_group()
+    navigation.add_argument('--estimate-review', action='store_true',
+                            help='Reconcile sibling budgets, fees, all-resource summaries and project amount')
+    navigation.add_argument('--recheck-estimate', type=Path, metavar='JSON',
+                            help='Revisit every estimate view against a previous full review')
+    navigation.add_argument('--session', action='store_true',
+                            help='Read bounded UTF-8 JSON lines for live views, estimates and snapshot queries')
     navigation.add_argument('--unit-path', action='append', help='Exact hierarchy name; repeat for each level')
     navigation.add_argument('--unit-budget', action='append', metavar='EXACT_NAME',
                             help='Select the exact unit path, then verify its budget; repeat for each level')
+    navigation.add_argument('--unit-budgets', type=Path, metavar='JSON',
+                            help='Read 1-12 distinct full unit paths in order from a JSON array of arrays')
+    navigation.add_argument('--compare-units', type=Path, metavar='JSON',
+                            help='Revisit units in a previous full read-open result and compare budget rows')
     navigation.add_argument('--tab', help='Unique visible enabled tab text; unavailable views are rejected')
     navigation.add_argument('--ribbon', help='Unique ribbon page title in the fingerprint-verified Qtitan host')
     native = sub.add_parser('native-inspect'); native.add_argument('--runtime', required=True, type=Path)
@@ -815,6 +935,18 @@ def main(argv=None):
     select_quota.add_argument('--runtime-root', required=True, type=Path)
     select_quota.add_argument('--project-id', required=True)
     select_quota.add_argument('--path', required=True)
+    select_quota.add_argument('--column', type=int, default=0, help='Zero-based budget column for selection')
+    resources = sub.add_parser('quota-resources', help='Read quota resources and restore budget selection')
+    for flag in ('state', 'runtime-root', 'snapshot'):
+        resources.add_argument('--' + flag, required=True, type=Path)
+    scope = resources.add_mutually_exclusive_group(required=True)
+    scope.add_argument('--paths', type=Path, help='JSON array of 1-20 exact reviewed quota paths')
+    scope.add_argument('--all-ordinary', action='store_true', help='Scan all 定/换 in the current budget, excluding 补')
+    scope.add_argument('--reuse-request', type=Path, help='Scan all sibling candidates for reviewed reuse groups')
+    resources.add_argument('--project-id', required=True)
+    resources.add_argument('--expected-sha256', required=True)
+    resources.add_argument('--double-read', action='store_true', help='Verify each selection again after the event loop')
+    resources.add_argument('--group-size', type=int, default=1, help='Read 1-5 quotas per navigation callback')
     price_confirm = sub.add_parser('supplement-price-confirm', help='Continue the original owned supplement price allocation dialog')
     price_confirm.add_argument('--state', required=True, type=Path)
     price_confirm.add_argument('--runtime-root', required=True, type=Path)
@@ -825,8 +957,15 @@ def main(argv=None):
     price_download = sub.add_parser('price-association-download', help='Download a public association price PDF; never modifies an estimate')
     price_download.add_argument('--url', required=True)
     price_download.add_argument('--output', type=Path, required=True)
+    native_download = sub.add_parser('price-native-download', help='Download and verify a vendor package through the Windows Guangcai panel')
+    native_download.add_argument('--source', required=True, choices=('association', 'construction', 'highway'))
+    native_download.add_argument('--period', required=True, help='Price issue YYYY-MM')
+    native_download.add_argument('--window-handle', type=int, help='Exact GCCP7 MainWindowHandle (required if absent locally)')
+    native_download.add_argument('--text', help='Return up to five already verified matching quotes')
     prices = sub.add_parser('price-catalog', help='Read the local Beijing construction information-price package')
     prices.add_argument('--package', type=Path)
+    prices.add_argument('--source', choices=('association', 'construction', 'highway'),
+                        help='Read one native source independently, with --period')
     prices.add_argument('--period', help='Read both original local packages for YYYY-MM')
     prices.add_argument('--cache-root', type=Path)
     prices.add_argument('--copy-packages', type=Path, help='Snapshot both original package folders to a new folder')
@@ -835,7 +974,9 @@ def main(argv=None):
     prices.add_argument('--market', type=Path)
     prices.add_argument('--assistant-library', type=Path, help='Create a merged copy readable by the existing assistant')
     price_plan = sub.add_parser('price-plan', help='Match zero-price resource rows to reviewed information prices')
-    price_plan.add_argument('--capture', required=True, type=Path)
+    plan_input = price_plan.add_mutually_exclusive_group(required=True)
+    plan_input.add_argument('--capture', type=Path, help='Current single-unit price-view')
+    plan_input.add_argument('--estimate', type=Path, help='Complete estimate review for all units, offline')
     price_plan.add_argument('--package', type=Path)
     price_plan.add_argument('--period', help='Read both original local packages for YYYY-MM')
     price_plan.add_argument('--cache-root', type=Path)
@@ -865,8 +1006,18 @@ def main(argv=None):
     price_recovery.add_argument('--refresh-view', action='store_true')
     price_recovery.add_argument('--confirm-staged', action='store_true')
     reuse = sub.add_parser('quota-reuse-plan', help='Compare reviewed material variants with a captured budget, without writing')
-    reuse.add_argument('--capture', required=True, type=Path, help='JSON output of native-inspect')
-    reuse.add_argument('--request', required=True, type=Path, help='JSON quota and material variants to review')
+    reuse_input = reuse.add_mutually_exclusive_group(required=True)
+    reuse_input.add_argument('--capture', type=Path, help='JSON output of native-inspect')
+    reuse_input.add_argument('--estimate', type=Path, help='Screen existing materials against a full estimate offline')
+    reuse.add_argument('--unit-path', action='append', help='Exact estimate unit path, repeat for every level')
+    reuse_source = reuse.add_mutually_exclusive_group(required=True)
+    reuse_source.add_argument('--request', type=Path, help='JSON quota and material variants to review')
+    reuse_source.add_argument('--draft', action='store_true', help='Draft variants with one unique main material per row')
+    reuse.add_argument('--resources', type=Path, action='append',
+                       help='Successful quota-resources envelope. Repeat only for read-only estimate screening')
+    reuse.add_argument('--project-id', help='Reviewed project for grouped reuse')
+    reuse.add_argument('--expected-sha256', help='Reviewed disk SHA256 for grouped reuse')
+    reuse.add_argument('--emit-plan', action='store_true', help='Export only a fully resolved quantity plan')
     clone = sub.add_parser('quota-clone', help='Copy the selected quota below itself, rename one main material and fill quantity')
     for flag in ('state', 'runtime-root', 'inspector'):
         clone.add_argument('--' + flag, required=True, type=Path)
@@ -889,15 +1040,24 @@ def main(argv=None):
     recovery.add_argument('--review-expression', help='Reconcile an already corrected scaled area expression against the original dispatch')
     for operation, help_text in (
         ('runtime-prepare', 'Check scope and prepare a runtime without dispatching a quota write'),
-        ('quota-run', 'Insert one verified quota, fill its quantity, and read it back'),
+        ('quota-run', 'Insert reviewed quotas, fill quantities, and read back amounts and resources'),
     ):
         p = sub.add_parser(operation, help=help_text)
+        if operation == 'quota-run':
+            p.add_argument('--audit', action='store_true', help='Audit no-save insertion, amounts and resources from the ledger')
         for flag in ('db', 'state', 'inspector', 'runtime-root'):
             p.add_argument('--' + flag, required=flag != 'db', type=Path)
-        for flag in ('project-id', 'quantity', 'command-id'):
+        for flag in ('project-id', 'command-id'):
             p.add_argument('--' + flag, required=True)
+        scope = p.add_mutually_exclusive_group(required=True)
+        scope.add_argument('--quantity')
+        scope.add_argument('--section-items', type=Path, help='1-5 reviewed no-save insertions in one budget')
+        p.add_argument('--expected-sha256', help='Reviewed disk SHA256 for --section-items')
+        if operation == 'quota-run':
+            p.add_argument('--review-sha256', help='Exact runtime-prepare plan digest for --section-items')
         parent = p.add_mutually_exclusive_group(required=True)
         parent.add_argument('--parent-id', help='Business ID of an existing top-level section')
+        parent.add_argument('--item-sections',action='store_true',help='Require an exact section path in each item')
         parent.add_argument('--parent-section', action='append',
                             help='Exact section name, repeat from the top level to the target section')
         p.add_argument('--selected-anchor', action='store_true',
@@ -908,6 +1068,7 @@ def main(argv=None):
         p.add_argument('--vendor-id', type=int, help='Exact subitem ID from catalog search')
         p.add_argument('--library-root', type=Path, help='Use this installed library instead of the bundled export')
         p.add_argument('--expect-unit', help='With --vendor-id, require this exact live unit before insertion')
+        p.add_argument('--candidate-evidence', help='Reuse the verified unit from a same-session --vendor-ids batch')
         p.add_argument('--item-label', help='Distinct work scope written to the remark; the same scope cannot be inserted twice')
         p.add_argument('--candidate-code', help='Exact GCCP code for catalog-free execution')
         p.add_argument('--candidate-unit', help='Exact GCCP unit for catalog-free execution')
@@ -962,6 +1123,39 @@ def main(argv=None):
                  'quota-unit', 'quota-note', 'expected', 'value'):
         quantity.add_argument('--' + flag, required=True)
     quantity.add_argument('--check-only', action='store_true')
+    batch = sub.add_parser('quota-quantity-batch', help='Review and update ordered numeric quantities in one budget')
+    for flag in ('state', 'runtime-root', 'snapshot'):
+        batch.add_argument('--' + flag, required=True, type=Path)
+    batch_input = batch.add_mutually_exclusive_group(required=True)
+    batch_input.add_argument('--request', type=Path)
+    batch_input.add_argument('--reviewed-plan', type=Path, help='Recompute a complete quota-quantity-plan before dispatch')
+    project_quantities = sub.add_parser('quota-quantity-plan', help='Resolve exact targets and project budget cells offline')
+    revision = sub.add_parser('quota-revision', help='Compare quantity CSVs and reconcile reviewed mappings offline')
+    for flag in ('baseline', 'revision', 'mapping', 'snapshot'):
+        revision.add_argument('--' + flag, type=Path, required=flag in ('baseline', 'revision'))
+    revision.add_argument('--project-id')
+    revision.add_argument('--draft-from', type=Path, metavar='OLD_MAPPING',
+                          help='Suggest exact targets from a related mapping and --snapshot, without carrying approval')
+    revision.add_argument('--expected-sha256')
+    revision.add_argument('--emit-plan', action='store_true', help='Output a standard reviewed plan for separate execution')
+    revision.add_argument('--allow-deferred', action='store_true', help='Plan only explicitly matched rows after deferrals')
+    for flag in ('request', 'snapshot'):
+        project_quantities.add_argument('--' + flag, required=True, type=Path)
+    for flag in ('project-id', 'expected-sha256'):
+        project_quantities.add_argument('--' + flag, required=True)
+    batch.add_argument('--project-id', required=True)
+    batch.add_argument('--command-id', required=True)
+    batch.add_argument('--expected-sha256', required=True, help='Reviewed GPB7 digest for the current binding')
+    batch.add_argument('--check-only', action='store_true', help='Verify every reviewed target without writing')
+    batch.add_argument('--audit', action='store_true',
+                       help='Audit a completed reviewed plan against the independent final readback, without saving')
+    audit = sub.add_parser('quota-quantity-audit', help='Verify completed quantity evidence and propose inverse literals offline')
+    for flag in ('state', 'snapshot'):
+        audit.add_argument('--' + flag, required=True, type=Path)
+    audit.add_argument('--project-id', required=True)
+    audit.add_argument('--command-id', required=True)
+    audit.add_argument('--allow-partial', action='store_true',
+                       help='Audit a settled prefix and propose remaining targets without dispatching')
     formula = sub.add_parser('quota-formula', help='Write one reviewed four-operator natural-quantity expression')
     for name in ('state', 'runtime-root'):
         formula.add_argument('--' + name, required=True, type=Path)
@@ -1033,6 +1227,9 @@ def main(argv=None):
     save.add_argument('--save-timeout', type=int, default=DEFAULT_SAVE_TIMEOUT)
     save.add_argument('--check-only', action='store_true')
     save.add_argument('--price-summary', action='store_true', help='Verify Save from the resource summary')
+    binding = save.add_mutually_exclusive_group()
+    binding.add_argument('--after-batch', help='Require the exact verified projected budget and unchanged original disk')
+    binding.add_argument('--after-section', help='Require the completed insertion plan and unchanged final live budget')
     factor = sub.add_parser('quota-short-drive-factor', help='Apply the reviewed Beijing 2025 11-34 short-drive rule')
     for flag in ('state', 'runtime-root', 'inspector'):
         factor.add_argument('--' + flag, required=True, type=Path)
@@ -1079,6 +1276,17 @@ def main(argv=None):
     status.add_argument('--command-id', required=True)
     status.add_argument('--include-resources', action='store_true',
                         help='Include archived resource rows verified for this command')
+    status.add_argument('--audit-insert', action='store_true',
+                        help='Check zero insertion, quantity and materials from a completed no-save quota-run')
+    status.add_argument('--audit-section',action='store_true',help='Verify an entire section or its completed prefix offline')
+    return parser
+
+
+def main(argv=None):
+    # JSON wire encoding is UTF-8 even when a Windows console defaults to GBK.
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    parser = build_parser()
     try:
         if sys.flags.optimize:
             raise Rejected('OPTIMIZATION_UNSUPPORTED', 'Run with Python assertions enabled')
@@ -1139,7 +1347,11 @@ def main(argv=None):
                 finally:
                     catalog.close()
                 code = entry['code']
-            if args.query_status or args.close_query:
+            if args.vendor_ids is not None:
+                if args.db is not None:
+                    raise Rejected('CATALOG_ARGUMENTS', 'Use --vendor-ids without --db')
+                data = lookup(args.state, args.runtime_root, args.project_id, None, vendor_ids=args.vendor_ids)
+            elif args.query_status or args.close_query:
                 data = lookup(args.state, args.runtime_root, args.project_id, None,
                               query_action='status' if args.query_status else 'close')
             elif vendor is not None:
@@ -1156,10 +1368,16 @@ def main(argv=None):
         elif args.command == 'command-reconcile':
             data = reconcile(args.state, args.db, args.runtime, json.loads(args.request.read_text(encoding='utf-8-sig')),
                              inspector=args.inspector, reviewed_expression=args.review_expression)
+        elif args.command in ('runtime-prepare','quota-run') and args.section_items is not None:
+            data = run_section(args)
         elif args.command in ('runtime-prepare', 'quota-run'):
             from .native_runtime import prepare_entry
+            if args.item_sections or args.expected_sha256 is not None or getattr(args,'review_sha256',None) is not None:
+                raise Rejected('SECTION_PLAN_INVALID','Section SHA256 options require --section-items')
             save = args.parent_section is None and not args.no_save
             if args.command == 'quota-run':
+                if args.audit and save:
+                    raise Rejected('INSERT_AUDIT_INVALID', 'Audit requires a no-save insertion')
                 require_quota_execution_scope(args.parent_section, selected_anchor=args.selected_anchor,
                                               save=save)
             manifest, request_path, request = prepare_entry(args.db, args.state, args.inspector,
@@ -1169,7 +1387,8 @@ def main(argv=None):
                 parent_sections=args.parent_section, save_timeout=args.save_timeout,
                 save=save, selected_anchor=args.selected_anchor,
                 navigate_anchor=args.navigate_anchor, vendor_id=args.vendor_id,
-                library_root=args.library_root, expect_unit=args.expect_unit, item_label=args.item_label)
+                library_root=args.library_root, expect_unit=args.expect_unit, item_label=args.item_label,
+                candidate_evidence=args.candidate_evidence)
             data = dict(runtime=str(manifest), request_path=str(request_path), business_dispatches=0)
             if args.parent_section is not None:
                 data['execution_eligible'] = args.selected_anchor
@@ -1177,6 +1396,17 @@ def main(argv=None):
                 data['anchor_check'] = preparation.get('anchor_check')
             if args.command == 'quota-run':
                 data = {**execute(args.state, args.db, manifest, request), 'runtime':str(manifest)}
+                if args.audit:
+                    from contextlib import closing
+                    from .native_insert_audit import audit_insert
+                    try:
+                        with closing(Ledger(args.state)) as store:
+                            data['audit'] = audit_insert(store, args.command_id)
+                    except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, OSError,
+                            RuntimeError, sqlite3.Error, FoundationError) as exc:
+                        raise Rejected('INSERT_COMMITTED_AUDIT_FAILED',
+                                       f'{args.command_id} already committed. Do not replay. '
+                                       f'Check command-status --audit-insert. {exc}') from exc
         elif args.command == 'quota-supplement':
             if args.fee_components:
                 raise Rejected('SUPPLEMENT_COMPONENTS_DISABLED', 'Component form persistence is unverified; use zero-price insertion and the accepted supplement price workflow')
@@ -1219,6 +1449,30 @@ def main(argv=None):
             elif args.select_quota is not None:
                 raise Rejected('RESOURCE_FIELD_INVALID', '--select-quota requires --resource-content or --resource-spec')
             data = edit_material(args.state, args.runtime_root, request, check_only=args.check_only)
+        elif args.command == 'quota-quantity-audit':
+            from .native_quantity_batch import audit_quantity_batch
+            from gccp_foundation.domain.json_values import loads
+            data = audit_quantity_batch(args.state, args.project_id, args.command_id,
+                                        loads(args.snapshot.read_text(encoding='utf-8-sig')),
+                                        allow_partial=args.allow_partial)
+        elif args.command == 'quota-revision':
+            from .native_revision import revision_command
+            data = revision_command(args)
+        elif args.command == 'quota-quantity-plan':
+            from .native_quantity_plan import quantity_plan
+            from gccp_foundation.domain.json_values import loads
+            data = quantity_plan(loads(args.snapshot.read_text(encoding='utf-8-sig')),
+                                 loads(args.request.read_text(encoding='utf-8-sig')),
+                                 args.project_id, args.expected_sha256)
+        elif args.command == 'quota-quantity-batch':
+            from .native_quantity_batch import quantity_batch
+            from gccp_foundation.domain.json_values import loads
+            data = quantity_batch(args.state, args.runtime_root, args.project_id, args.command_id,
+                                  loads(args.snapshot.read_text(encoding='utf-8-sig')),
+                                  loads(args.request.read_text(encoding='utf-8-sig')) if args.request else None,
+                                  args.expected_sha256, check_only=args.check_only, audit=args.audit,
+                                  projection=loads(args.reviewed_plan.read_text(encoding='utf-8-sig'))
+                                  if args.reviewed_plan else None)
         elif args.command == 'quota-quantity':
             from .native_material_edit import edit_material
             request = {key: getattr(args, key) for key in (
@@ -1282,7 +1536,8 @@ def main(argv=None):
         elif args.command == 'project-save':
             from .native_project_save import save_project
             data = save_project(args.state, args.runtime_root, args.project_id, args.command_id,
-                                args.save_timeout, check_only=args.check_only, price_summary=args.price_summary)
+                                args.save_timeout, check_only=args.check_only, price_summary=args.price_summary,
+                                after_batch=args.after_batch, after_section=args.after_section)
         elif args.command == 'quota-short-drive-factor':
             from .native_standard_factor import apply_short_drive_factor
             request = dict(project_id=args.project_id, quantity=args.quantity, command_id=args.command_id,
@@ -1339,15 +1594,26 @@ def main(argv=None):
                 raise Rejected('REUSE_ARGUMENT_INVALID', 'Use --variants or both --material-name and --quantity')
             data = clone_quota(args.state, args.runtime_root, args.inspector, request)
         elif args.command == 'quota-reuse-plan':
-            from .quota_reuse import plan_reuse
-            data = plan_reuse(json.loads(args.capture.read_text(encoding='utf-8-sig')),
-                              json.loads(args.request.read_text(encoding='utf-8-sig')))
+            from .quota_reuse import reuse_command
+            data = reuse_command(args)
         elif args.command == 'shaft-quantity-plan':
             from .shaft_quantity_plan import plan_shaft_quantities
             data = plan_shaft_quantities(json.loads(args.request.read_text(encoding='utf-8-sig')))
         elif args.command == 'price-association-download':
             from .association_download import download_association_pdf
             data = download_association_pdf(args.url, args.output)
+        elif args.command == 'price-native-download':
+            from .native_price_download import download_native_price
+            data = download_native_price(args.source, args.period, args.window_handle, text=args.text)
+        elif args.command == 'price-catalog' and args.source:
+            from .native_price_download import read_native_issue
+            if not args.period or any((args.package, args.association, args.market, args.copy_packages, args.assistant_library)):
+                raise Rejected('PRICE_PACKAGE_INPUT', 'Use --source with --period, optional --cache-root and --text only')
+            package, quotes = read_native_issue(args.source, args.period, cache=args.cache_root)
+            if args.text:
+                term = args.text.casefold()
+                quotes = [q for q in quotes if term in f"{q['material']} {q['specification']}".casefold()]
+            data = dict(count=len(quotes), quotes=quotes, package=str(package), business_dispatches=0)
         elif args.command == 'price-catalog':
             from .information_prices import (combine_assistant_library, read_association_prices,
                 read_beijing_construction_prices, read_market_prices)
@@ -1374,16 +1640,28 @@ def main(argv=None):
             from .information_prices import (plan_prices, read_association_prices, read_beijing_construction_prices,
                 read_market_prices)
             from .native_price import SUMMARY_HEADERS
-            capture = json.loads(args.capture.read_text(encoding='utf-8-sig'))
-            capture = capture.get('data', capture)
-            if capture['headers'] != SUMMARY_HEADERS or capture['count'] != len(capture['rows']):
-                raise Rejected('PRICE_CAPTURE_INVALID', 'Provide a complete price-view result')
+            if args.estimate:
+                from .native_estimate_review import previous_review
+                from .native_estimate_prices import estimate_prices, price_scope
+                review = previous_review(args.estimate)
+                targets = price_scope(review['observations'])
+            else:
+                capture = json.loads(args.capture.read_text(encoding='utf-8-sig'))
+                capture = capture.get('data', capture)
+                if capture['headers'] != SUMMARY_HEADERS or capture['count'] != len(capture['rows']):
+                    raise Rejected('PRICE_CAPTURE_INVALID', 'Provide a complete price-view result')
             aliases = json.loads(args.aliases.read_text(encoding='utf-8-sig')) if args.aliases else []
             package, association = price_package_paths(args)
-            data = plan_prices(capture['rows'], read_beijing_construction_prices(package),
-                               read_association_prices(association) if association else [],
-                               tax_basis=args.tax_basis, aliases=aliases,
-                               market=read_market_prices(args.market) if args.market else [])
+            needed = not args.estimate or any(not t['flags'] for t in targets)
+            sources = dict(construction=read_beijing_construction_prices(package) if needed else [],
+                           association=read_association_prices(association) if needed and association else [],
+                           tax_basis=args.tax_basis,aliases=aliases,
+                           market=read_market_prices(args.market) if needed and args.market else [])
+            if args.estimate:
+                data = estimate_prices(review,targets,**sources)
+                data['catalogs_read'] = needed
+            else:
+                data = plan_prices(capture['rows'],**sources)
         elif args.command == 'price-reconcile':
             from .native_price import reconcile_price
             data = reconcile_price(args.state, args.command_id, refresh_view=args.refresh_view,
@@ -1407,16 +1685,40 @@ def main(argv=None):
                 require_new_name=args.require_new_name, new_value=args.new_value,
                 reference_name=args.reference_name,
             )
+        elif args.command == 'template-plan':
+            from .native_template_plan import template_command
+            data = template_command(args)
+        elif args.command == 'estimate-report':
+            from .native_estimate_report import report_snapshot
+            data = report_snapshot(args.snapshot, args.price_period, args.compare_with,
+                                   args.reviewed_plan, args.plan_snapshot, args.state, args.batch_id, args.section_id,
+                                   template_review=args.template_review)
         elif args.command == 'read-open':
-            from .native_readonly import read_open
+            from .native_readonly import read_open, read_unit_paths
+            if args.session:
+                from .native_read_session import run_session
+                return run_session(args.workcopy, args.expected_sha256, args.runtime_root, sys.stdin.buffer, sys.stdout)
             data = read_open(args.workcopy, args.expected_sha256, args.runtime_root,
-                             unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon, unit_budget=args.unit_budget)
+                             unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon, unit_budget=args.unit_budget,
+                             unit_budgets=read_unit_paths(args.unit_budgets) if args.unit_budgets else None,
+                             compare_units=args.compare_units, estimate_review=args.estimate_review,
+                             recheck_estimate=args.recheck_estimate)
         elif args.command == 'supplement-price-confirm':
             from .native_material_edit import confirm_supplement_price
             data = confirm_supplement_price(args.state, args.runtime_root, args.command_id)
+        elif args.command == 'quota-resources':
+            from .native_resource_scan import scan_resources
+            from gccp_foundation.domain.json_values import loads
+            data = scan_resources(args.state, args.runtime_root, args.project_id, args.expected_sha256,
+                                  loads(args.snapshot.read_text(encoding='utf-8-sig')),
+                                  loads(args.paths.read_text(encoding='utf-8-sig')) if args.paths else None,
+                                  reuse_request=loads(args.reuse_request.read_text(encoding='utf-8-sig'))
+                                  if args.reuse_request else None,
+                                  double_read=args.double_read, all_ordinary=args.all_ordinary,
+                                  group_size=args.group_size)
         elif args.command == 'quota-select':
             from .native_material_edit import select_budget_row
-            data = select_budget_row(args.state, args.runtime_root, args.project_id, args.path)
+            data = select_budget_row(args.state, args.runtime_root, args.project_id, args.path, column=args.column)
         elif args.command == 'native-inspect':
             _, worker = runtime_config(args.runtime)
             r = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'], capture_output=True,
@@ -1430,15 +1732,32 @@ def main(argv=None):
                 data = dict(row) if row else None
                 if data and data['result']:
                     data['result'] = json.loads(data['result'])
+                    if data['phase'] == 'batch_progress':
+                        # Report the actual row states even after a later read-only reconciliation.
+                        data['child_phases'] = {}
+                        for key in data['result']['child_ids']:
+                            child = store.db.execute('SELECT phase FROM native_cli_commands WHERE command_id=? AND project_id=?',
+                                                     (key, data['project_id'])).fetchone()
+                            data['child_phases'][key] = child['phase'] if child else 'not_started'
                 if args.include_resources:
                     if data is None:
                         raise Rejected('COMMAND_NOT_FOUND', 'No durable command found with this ID')
                     data['resources'] = command_resource_evidence(store, data)
+                if args.audit_insert:
+                    from .native_insert_audit import audit_insert
+                    if data is None:
+                        raise Rejected('COMMAND_NOT_FOUND', 'No durable command found with this ID')
+                    data['audit'] = audit_insert(store, args.command_id)
+                if args.audit_section:
+                    from .native_section_run import section_status
+                    if not data:
+                        raise Rejected('COMMAND_NOT_FOUND','No section command found')
+                    data['audit'] = section_status(store,data)
             finally:
                 store.close()
         print(json.dumps(dict(schema='gccp.native-cli.v0.1', status='ok', data=data, error=None), ensure_ascii=False, indent=2))
         return 0
-    except (ValueError, TypeError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         detail = (exc.detail.to_dict() if isinstance(exc, FoundationError)
                   else dict(code=getattr(exc, 'code', 'NATIVE_CLI_ERROR'), message=str(exc), retry_allowed=False))
         print(json.dumps(dict(schema='gccp.native-cli.v0.1', status='blocked', data=None,

@@ -1,0 +1,156 @@
+{
+  "version": "0.3.6+audit.20261213.8",
+  "scope": "one authorized test project, CLI elapsed milliseconds, no human timings",
+  "units": {
+    "separate": {
+      "ms": [
+        9872,
+        9765,
+        9856
+      ],
+      "median_ms": 9856,
+      "native_calls": 4
+    },
+    "shared": {
+      "ms": [
+        6635,
+        6760,
+        6651
+      ],
+      "median_ms": 6651,
+      "native_calls": 4
+    },
+    "compare": {
+      "ms": [
+        5174,
+        5245,
+        5165
+      ],
+      "median_ms": 5174,
+      "native_calls": 2
+    }
+  },
+  "unit_rows": [
+    [
+      79,
+      35
+    ],
+    [
+      152,
+      3
+    ]
+  ],
+  "inputs": {
+    "counts": {
+      "quantity": 11,
+      "same": 27,
+      "note": 1
+    },
+    "decisions": {
+      "manual_review": 1,
+      "matched": 5,
+      "blocked": 3,
+      "deferred": 3
+    },
+    "pipe_difference_m": "36.78",
+    "plan_blocked": true
+  },
+  "runs": {
+    "separate": {
+      "forward_ms": {
+        "begin": 1304,
+        "forward-report": 334,
+        "forward-plan": 365,
+        "pre": 4091,
+        "up": 11491,
+        "mid": 1266,
+        "audit": 499
+      },
+      "restore_ms": {
+        "back-plan": 342,
+        "back": 11562,
+        "end": 1276,
+        "audit-back": 490
+      },
+      "save_restored_ms": {
+        "savecheck": 4436,
+        "saved": 14301,
+        "postsave": 1287
+      },
+      "forward_total_ms": 19350,
+      "restored_save_total_ms": 20024,
+      "save_calls": 4,
+      "all_ms": 53044
+    },
+    "integrated": {
+      "forward_ms": {
+        "start": 1311,
+        "report": 335,
+        "plan": 358,
+        "six": 11824
+      },
+      "restore_ms": {
+        "mid": 1303,
+        "return": 339,
+        "restore": 11979,
+        "end": 1304
+      },
+      "save_restored_ms": {
+        "savecheck": 4534,
+        "saved": 14416,
+        "postsave": 1324
+      },
+      "forward_total_ms": 13828,
+      "restored_save_total_ms": 20274,
+      "save_calls": 4,
+      "all_ms": 49027
+    },
+    "bound_save": {
+      "forward_ms": {
+        "start": 1312,
+        "report": 331,
+        "plan": 354,
+        "six": 12135
+      },
+      "restore_ms": {
+        "mid": 1337,
+        "return": 340,
+        "restore": 11915,
+        "end": 1306
+      },
+      "save_restored_ms": {
+        "savecheck": 4033,
+        "saved": 13771,
+        "postsave": 1337
+      },
+      "forward_total_ms": 14132,
+      "restored_save_total_ms": 19141,
+      "save_calls": 3,
+      "all_ms": 48171
+    }
+  },
+  "verified_commands": 45,
+  "steps": 36,
+  "budget_changed_cells_per_direction": 35,
+  "save_stable_wait_ms": 7784,
+  "archive_amount": "7391873.21",
+  "live_versions": [
+    6,
+    7
+  ],
+  "offline_draft": {
+    "sample": {
+      "suggested": 6
+    },
+    "sample_ms": 323,
+    "historical": {
+      "manual_review": 4,
+      "blocked": 3,
+      "suggested": 2,
+      "previously_deferred": 3
+    },
+    "historical_ms": 344,
+    "approval_required": true,
+    "verified_reverse_plan_equal": true
+  }
+}

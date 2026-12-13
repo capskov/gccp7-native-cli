@@ -72,7 +72,8 @@ def price_only_budget_delta(previous, current):
 
 def budget_rows_sha256(capture):
     budget = table(capture, '工程量表达式')
-    encoded = json.dumps([budget['headers'], budget['rows']], ensure_ascii=False, separators=(',', ':'))
+    # Ledger serialization sorts object keys. Preserve the native row order but ignore JSON key order.
+    encoded = json.dumps([budget['headers'], budget['rows']], sort_keys=True, ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 

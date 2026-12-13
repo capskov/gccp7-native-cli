@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 
-from .native_build import TEMPLATES, compile_bridge, profile_path
+from .native_build import TEMPLATES, compile_bridge, profile_path, with_sdk_boundary
 from .native_cli import Rejected, digest, encoded, initialize_commands, runtime_config
 from .native_delete import load_bridge, save_result
 from .native_runtime import _replace, displayed_quantity, normalize_quantity, render_transport
@@ -108,8 +108,10 @@ def confirm_supplement_price(state, runtime_root, command_id):
             result.pop('error',None);save_result(store,result,'readback_verified');return result
 
 
-def select_budget_row(state, runtime_root, project_id, path):
+def select_budget_row(state, runtime_root, project_id, path, *, column=0):
     """Use the already verified focus adapter; certify identical budget before/after."""
+    if type(column) is not int or not 0 <= column < 13:
+        raise Rejected('NAVIGATION_COLUMN_INVALID', 'Budget column must be between 0 and 12')
     with closing(Ledger(state)) as store:
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
         if project is None:
@@ -122,33 +124,60 @@ def select_budget_row(state, runtime_root, project_id, path):
             profile = profile_path(ctx.profile_id)
             manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile))
             manager.validate_session(ctx)
-            bridge = build_material_bridge(Path(runtime_root)/'navigation'/uuid.uuid4().hex, 'select-'+uuid.uuid4().hex, meta, profile)
-            before = bridge.call('inspect', timeout=25)
+            directory = Path(runtime_root)/'navigation'/uuid.uuid4().hex
+            command = 'select-'+uuid.uuid4().hex
+            bridge = build_material_bridge(directory, command, meta, profile, navigation_only=True)
+            try:
+                before = bridge.call('inspect', timeout=25)
+            except TimeoutError as exc:
+                raise Rejected('SELECT_INSPECTION_TIMEOUT',
+                               f'{command}: initial read unresolved. No selection sent. '
+                               f'Preserve the request and check {directory.resolve()}') from exc
             budget = table(before, '工程量表达式')
             original = rows(budget)
             if path not in original or original[path]['values'][1] not in ('定', '换', '补'):
                 raise Rejected('QUOTA_TARGET_MISMATCH', 'Exact current quota path required')
-            focus = bridge.call('material.focus', expected_target=dict(path=path, quota=original[path]['values']))
+            focus = bridge.call('material.focus', expected_target=dict(path=path, quota=original[path]['values'],
+                                                                        focus_column=column))
             after = bridge.call('inspect', timeout=25)
             current = table(after, '工程量表达式')
             manager.validate_session(ctx)
-            if rows(current) != original or current['current']['row_path_session_only'] != path:
+            if (rows(current) != original or current['current']['row_path_session_only'] != path
+                    or current['current'].get('column_session_only') != column
+                    or focus.get('business_dispatches') != 0 or focus.get('application_selection_changed') is not True):
                 raise Rejected('NAVIGATION_READBACK_MISMATCH', 'Selection or unchanged budget could not be verified')
             return dict(status='native_quota_selection_verified', path=path, business_dispatches=0, capture=after, ipc_records=bridge.records)
 
 
-def build_material_bridge(directory, command, meta, profile, *, operation='material.edit', template='material_edit.h.in'):
+def build_material_bridge(directory, command, meta, profile, *, operation='material.edit', template='material_edit.h.in',
+                          quantity_plan=None, navigation_only=False, headers=None):
     generated = render_transport(TEMPLATES, directory, command, meta['session'], profile,
                                  project_window_prefix(meta['workcopy_path']))
     generated['operations.h'] = (TEMPLATES / template).read_text(encoding='utf-8')
+    if navigation_only:
+        if quantity_plan is not None or template != 'material_edit.h.in':
+            raise Rejected('NAVIGATION_INVALID', 'Navigation requires a dedicated read-only build')
+        generated['operations.h'] = '#define GCCP_RESOURCE_SCAN\n' + generated['operations.h']
+    if quantity_plan is not None:
+        # Only literal JSON data goes into the compiled allowlist. No caller-supplied C++.
+        plan = encoded(quantity_plan).encode('utf-8').hex()
+        chunks = [f'    data.append("{plan[i:i+2048]}");' for i in range(0, len(plan), 2048)]
+        generated['operations.h'] = '\n'.join([
+            '#define GCCP_QUANTITY_BATCH', 'static QJsonArray reviewedQuantities() {', '    QByteArray data;',
+            *chunks, '    return QJsonDocument::fromJson(QByteArray::fromHex(data)).array();', '}',
+            generated['operations.h']])
     guard = 'QStringList{"insert","material.confirm","note.commit","quantity.commit","name.set","quantity.set","quantity.normal.zero","quantity.normal.one","save"}.contains(op)'
     operations = (operation,) if isinstance(operation, str) else operation
     operation_guard = ' || '.join(f'op == "{name}"' for name in operations)
     generated['bridge.cpp'] = _replace(generated['bridge.cpp'], guard, operation_guard)
+    if headers is not None:
+        if not navigation_only:
+            raise Rejected('NAVIGATION_INVALID', 'Use shared SDK headers only for multi-part resource navigation')
+        generated['bridge.cpp'] = with_sdk_boundary(generated['bridge.cpp'])
     directory.mkdir(parents=True)
     for filename, source in generated.items():
         (directory / filename).write_text(source, encoding='utf-8', newline='\n')
-    compile_bridge(directory)
+    compile_bridge(directory, headers=headers)
     return load_bridge(directory)
 
 
@@ -575,6 +604,89 @@ def cancel_pending_quantity_edit(state, command_id):
             return result
 
 
+def verify_batch_amounts(budget, path):
+    """Bound batches to simple additive quotas and directly proportional main materials."""
+    owner = budget[path]['values']
+    for key, row in budget.items():
+        if key != path and not key.startswith(path + '/'):
+            continue
+        values = row['values']
+        if key != path and (key.rsplit('/', 1)[0] != path or values[1] != '主'
+                            or Decimal(values[6]) != main_material_quantity(owner[6], values[5])):
+            raise Rejected('QUANTITY_CHILD_MISMATCH', f'Unverified child quantity at {key}')
+        amount = (Decimal(values[6]) * Decimal(values[7])).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if not amount.is_finite() or Decimal(values[8]) != amount:
+            raise Rejected('QUANTITY_AMOUNT_MISMATCH', f'Quantity and unit price do not verify the amount at {key}')
+
+
+def verify_quantity_readback(ctx, request, target, original, current, after):
+    path = request['path']
+    old = original[path]['values']
+    actual = current[path]['values']
+    if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
+            or target['path'] != path or target['material'] != old
+            or target['column'] != 4 or target['value'] != request['value']
+            or old[4] != request['expected'] or actual[4] != request['value']
+            or Decimal(actual[6]) != Decimal(displayed_quantity(old[3], request.get('evaluated_quantity', request['value'])))
+            or actual[:4] + actual[5:6] + actual[7:8] + actual[9:] !=
+               old[:4] + old[5:6] + old[7:8] + old[9:]
+            or original.keys() != current.keys()):
+        raise Rejected('QUANTITY_READBACK_MISMATCH', 'Original quantity write is not verified')
+    if 'batch_id' in request:
+        verify_batch_amounts(current, path)
+        delta = Decimal(actual[8]) - Decimal(old[8])
+    for key, row in original.items():
+        if key == path:
+            continue
+        previous, observed = row['values'], current[key]['values']
+        if path.startswith(key + '/'):
+            if 'batch_id' in request and (observed[7] != previous[7] or observed[9] != previous[9]
+                                          or Decimal(observed[8]) - Decimal(previous[8]) != delta):
+                raise Rejected('QUANTITY_AMOUNT_MISMATCH', f'Ancestor amount did not follow the quota at {key}')
+            previous, observed = previous[:7] + previous[10:], observed[:7] + observed[10:]
+        elif key.startswith(path + '/'):
+            previous = previous[:6] + previous[7:8] + previous[9:]
+            observed = observed[:6] + observed[7:8] + observed[9:]
+        if previous != observed:
+            raise Rejected('QUANTITY_READBACK_MISMATCH', 'An unrelated budget field changed')
+    return actual
+
+
+def batch_quantity_dispatch(result, data, ctx):
+    """Recover a completed native receipt even if the CLI stopped before updating its ledger."""
+    runtime = Path(result['runtime'])
+    request = data['request']
+    matches = []
+    for path in (runtime / 'ipc').glob('*.result.json'):
+        entry = json.loads(path.read_bytes())
+        sent = entry.get('request', {})
+        if sent.get('outer_intent_id') == data['intent_id']:
+            matches.append(entry)
+    if len(matches) != 1:
+        raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'One original batch row receipt required')
+    record = matches[0]
+    sent = record['request']
+    receipt = record.get('receipt') or {}
+    nonce = sent.get('nonce', '')
+    before = rows(table(data['capture'], '工程量表达式'))
+    path = request['path']
+    expected = dict(path=path, value=request['value'], column=4, material=before[path]['values'],
+                    quota=before[path.rsplit('/', 1)[0]]['values'])
+    if (not re.fullmatch('[0-9a-f]{32}', nonce) or record.get('operation') != 'material.edit'
+            or sent.get('operation') != 'material.edit' or sent.get('command_id') != request['batch_id']
+            or result['command_id'] != request['command_id'] or sent.get('expected_target') != expected
+            or any(r.get('pid') != ctx.pid or r.get('created_filetime') != ctx.created_filetime for r in (sent, receipt))
+            or receipt.get('nonce') != nonce or receipt.get('status') != 'observed'
+            or receipt.get('callback_on_app_thread') is not True or receipt.get('business_dispatches') != 1
+            or receipt.get('setter_accepted') is not True):
+        raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'Batch quantity receipt does not identify this edit')
+    base = runtime / 'build' / nonce
+    if (json.loads(base.with_suffix('.native.intent').read_bytes()) != sent
+            or json.loads(base.with_suffix('.json').read_bytes()) != receipt):
+        raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'Native and client evidence disagree')
+    return record
+
+
 def reconcile_resource_edit(state, command_id, *, inspector=None):
     """Verify a resource edit from its original dispatch and fresh native snapshot."""
     with closing(Ledger(state)) as store:
@@ -612,8 +724,11 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                 if (not metadata.get('owned_workcopy') or len(windows) != 1
                         or desktop.process(ctx.pid)['created_filetime'] != ctx.created_filetime):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The original project window is required')
-            dispatches = [json.loads(Path(p).read_text(encoding='utf-8')) for p in result['ipc_records']]
-            dispatches = [p for p in dispatches if p['operation'] == 'material.edit']
+            if request.get('batch_id'):
+                dispatches = [batch_quantity_dispatch(result, data, ctx)]
+            else:
+                dispatches = [json.loads(Path(p).read_text(encoding='utf-8')) for p in result['ipc_records']]
+                dispatches = [p for p in dispatches if p['operation'] == 'material.edit']
             if (len(dispatches) != 1 or dispatches[0]['request'].get('outer_intent_id') != data['intent_id']
                     or dispatches[0]['receipt'].get('setter_accepted') is not True
                     or dispatches[0]['receipt'].get('business_dispatches') != 1):
@@ -635,32 +750,18 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The read-only inspector capture is incomplete')
             source_budget = table(before, '工程量表达式')
             target_budget = table(after, '工程量表达式')
+            if request.get('batch_id') and (after.get('callback_on_app_thread') is not True
+                    or after.get('business_dispatches') != 0 or any(target_budget[k] != source_budget[k]
+                        for k in ('headers', 'model_id_session_only', 'widget_id_session_only'))):
+                raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'Original batch budget view required')
             original = rows(source_budget)
             current = rows(target_budget)
             if request['field'] in ('quantity', 'quantity-expression'):
                 path = request['path']
-                old = original[path]['values']
-                actual = current[path]['values']
-                if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
-                        or target['path'] != path or target['material'] != old
-                        or target['column'] != 4 or target['value'] != request['value']
-                        or old[4] != request['expected'] or actual[4] != request['value']
-                        or Decimal(actual[6]) != Decimal(displayed_quantity(old[3], request.get('evaluated_quantity', request['value'])))
-                        or actual[:4] + actual[5:6] + actual[7:8] + actual[9:] !=
-                           old[:4] + old[5:6] + old[7:8] + old[9:]
-                        or original.keys() != current.keys()):
-                    raise Rejected('QUANTITY_READBACK_MISMATCH', 'Original quantity write is not verified')
-                for key, row in original.items():
-                    if key == path:
-                        continue
-                    previous, observed = row['values'], current[key]['values']
-                    if path.startswith(key + '/'):
-                        previous, observed = previous[:7] + previous[10:], observed[:7] + observed[10:]
-                    elif key.startswith(path + '/'):
-                        previous = previous[:6] + previous[7:8] + previous[9:]
-                        observed = observed[:6] + observed[7:8] + observed[9:]
-                    if previous != observed:
-                        raise Rejected('QUANTITY_READBACK_MISMATCH', 'An unrelated budget field changed')
+                actual = verify_quantity_readback(ctx, request, target, original, current, after)
+                if request.get('batch_id'):
+                    from .native_quantity_batch import reconcile_batch_step
+                    return reconcile_batch_step(store, ctx, result, data, dispatches[0], after, actual)
                 return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
             if request['field'] == 'concrete-grade':
                 path = request['path']

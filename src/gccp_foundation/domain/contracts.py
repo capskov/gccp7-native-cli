@@ -4,8 +4,6 @@ from importlib.resources import files
 import json
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
 from .errors import ContractError
 from .json_values import digest, freeze, loads, thaw
 from .models import JobPlan
@@ -16,6 +14,8 @@ TOOLS = {item["name"]: item for item in CATALOG["tools"]}
 
 
 def validate_schema(definition: str, data: Any) -> None:
+    from jsonschema import Draft202012Validator
+
     if definition not in SCHEMA["$defs"]:
         raise ContractError(f"Unknown schema: {definition}")
     value = thaw(freeze(data))

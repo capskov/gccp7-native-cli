@@ -4,13 +4,16 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $version = (& $Python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])").Trim()
-    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Cannot read build version' }
+    if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^\d+\.\d+\.\d+(?:\.dev\d+|rc\d+)?$') { throw 'Cannot read build version' }
+    $moduleVersion = (& $Python -c "import sys; sys.path.insert(0,'src'); import gccp_foundation; print(gccp_foundation.__version__)").Trim()
+    if ($LASTEXITCODE -ne 0 -or $moduleVersion -cne $version) { throw 'CLI and package versions differ' }
     if (-not $Output) { $Output = Join-Path $PWD "dist/build-$version" }
     $Output = [IO.Path]::GetFullPath($Output)
     if (Test-Path -LiteralPath $Output) { throw 'Choose a new build directory' }
     $bundle = Join-Path $Output 'package'
     New-Item -ItemType Directory -Path $bundle | Out-Null
     if (-not $WheelPython) { $WheelPython = $Python }
+    & (Join-Path $PSScriptRoot "build-native-price-helper.ps1")
     & $WheelPython -m pip wheel --no-deps --no-build-isolation --wheel-dir $bundle .
     if ($LASTEXITCODE -ne 0) { throw 'CLI wheel build failed' }
     & $Python -m PyInstaller --noconfirm --onedir --windowed --name GCCP7-Price-Assistant --paths src --distpath $bundle --workpath (Join-Path $Output 'pyinstaller') --specpath $Output src/gccp_material_price_assistant/material_prices.py

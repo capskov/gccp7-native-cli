@@ -10,6 +10,6 @@
 
 - `quota-run --quantity`、`quota-quantity --value`、`quota-clone --quantity` 和复制 `--variants` 的 `quantity` 写普通定额的公式栏，现有 CLI 入口用数字字面值，不接收原算式字符串。`quota-quantity --expected` 是旧公式值，不是旧显示量。
 - `10m`、`100m`、`10m2`、`100m2` 有显示换算契约。未支持倍率及精度按 CLI 拒绝为准，不绕过验证。复制入口同样核对公式值和显示量；离线覆盖不等同于每种倍率都已实机复制。
-- 数量表换单位或合并分项时保存可追溯的原算式和对应小计。广联达界面公式、CLI 数字填量和 CLI 原算式写入是不同能力；`quota-formula` 在当前已确认的 CLI 范围内在派发前禁用，不因软件能录公式就宣称 CLI 能录。
+- 数量表换单位或合并分项时保存可追溯的原算式和对应小计。批量改量只接受数字自然量。已有公式单列待核，禁止用计算结果直接覆盖。`quota-formula` 仅限[既有变量试验](agent-commands.md#公式写入本机测试版)，要求原本就符合测试版命名、准确摘要和明确授权。条件不符时只读，不改名绕过限制。
 - 资源的 `material-edit --field content` 是含量；`quota-supplement --quantity` 是补充子目表单输入。两者均不套用普通定额公式栏的语义。
 - 回读原输入、定额单位、显示量、单价和合价，核对其余预算行不变。异常按[诊断](diagnostics.md)核对原命令，无明确执行状态时不重发。变量另见[变量操作](quantity-variables.md)，复制步骤见[复制与核查](quota-reuse.md)，实机证据和未验范围见[数量与定位复盘](incident-quantity-selection.md)。

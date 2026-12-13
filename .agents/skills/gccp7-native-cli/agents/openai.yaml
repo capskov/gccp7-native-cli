@@ -1,4 +1,4 @@
 interface:
   display_name: "GCCP7 原生桥 CLI"
-  short_description: "用原生 CLI 在当前广联达概算里查定额、套项填量、补项、删项并核对回执"
-  default_prompt: "用 $gccp7-native-cli 操作当前广联达概算，先读回工程和定额，再按我指定的范围套项。"
+  short_description: "用原生 CLI 联查广联达概算、规划改量与补套、核对主材和回执"
+  default_prompt: "用 $gccp7-native-cli 操作当前广联达概算，先核对工程和未决回执，按任务范围选择整批规划或单项处理，只执行已授权的动作并读回复核。"

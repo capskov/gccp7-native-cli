@@ -83,6 +83,16 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     out["query_close_ready"] = buttons.size() == 1;
     out["query_search_ready"] = edits.size() == 1 && reviewedLibrary;
     out["query_controls"] = visibleControls;
+#ifdef GCCP_LOOKUP_BATCH
+    // Only drive the search editor belonging to the panel opened by this run.
+    static QPointer<QWidget> panel;
+    if (queryWindows.size() == 1 && op == "probe" && !panel && buttons.size() == 1)
+        panel = *queryWindows.begin();
+    if (op != "probe" && (!panel || queryWindows.size() != 1 || panel != *queryWindows.begin())) {
+        error = "query_window_changed"; return false;
+    }
+    if (edits.size() == 1) out["query_text"] = (*edits.begin())->text();
+#endif
     if (op == "probe") return true;
     if (queryWindows.size() != 1) { error = "query_not_unique"; return false; }
     if (op == "close") {
@@ -99,6 +109,13 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     if (op == "inspect") return true;
     if (op != "search") { error = "operation_not_allowed"; return false; }
     if (edits.size() != 1) { error = "search_editor_not_unique"; return false; }
+#ifdef GCCP_LOOKUP_BATCH
+    const auto code = req["expected_target"].toObject()["code"].toString();
+    if (!reviewedCodes().contains(code)) { error = "query_code_unreviewed"; return false; }
+    (*edits.begin())->setText(code);
+    out["query_text"] = (*edits.begin())->text();
+#else
     (*edits.begin())->setText(QStringLiteral(__LOOKUP_CODE__));
+#endif
     return true;
 }

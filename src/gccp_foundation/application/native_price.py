@@ -156,6 +156,8 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
         before = {identity: row for identity, row in before.items() if not is_derived(row)}
         after = {identity: row for identity, row in after.items() if not is_derived(row)}
     observed = {}
+    if not changes.keys() <= before.keys():
+        raise ValueError('A requested target is missing from the eligible baseline')
     before, after = before.copy(), after.copy()
     if not staged:
         for key, (price, source) in changes.items():
@@ -189,8 +191,11 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
             if (actual[:6] != row[:6] or actual[9:12] != row[9:12] or actual[14:] != row[14:]
                     or actual[12] not in (row[12], offer.get('supplier'))
                     or actual[13] not in (row[13], offer.get('brand')) or not same_price(actual[6], price)
-                    or Decimal(actual[7]) != (Decimal(row[7]) if staged else
-                        (Decimal(row[5]) * Decimal(price)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'))
+                    # A committed summary can aggregate underlying rounded lines, not
+                    # simply round the displayed total quantity times its new unit price.
+                    or abs(Decimal(actual[7]) - (Decimal(row[7]) if staged else
+                        (Decimal(row[5]) * Decimal(price)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')))
+                        > (Decimal('0') if staged else Decimal('0.01'))
                     or actual[8] != source):
                 raise ValueError('Target price or source readback differs')
             observed[identity] = actual
@@ -217,6 +222,8 @@ def approved_quote_value(item, offer, basis, *, native_direct=False):
 
 def price_command(state, runtime_root, project_id, *, operation, command_id=None, items=(), check_only=False,
                   assistant_root=None, native_direct=False):
+    if operation not in ('apply', 'controls', '人材机汇总', '预算书'):
+        raise Rejected('PRICE_OPERATION_INVALID', 'Unknown price operation')
     reviewed = [reviewed_price(item) for item in items]
     if native_direct and len(reviewed) != 1:
         raise Rejected('DIRECT_PRICE_SCOPE', 'Use one reviewed resource for native direct pricing')
@@ -257,6 +264,13 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                     or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'",
                                         (project_id,)).fetchone()):
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve the original pending command before pricing')
+            if operation == 'apply':
+                signature = digest(dict(project_id=project_id, items=items))
+                prior = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
+                if prior:
+                    if prior['request_digest'] == signature and prior['phase'] == 'readback_verified':
+                        return dict(json.loads(prior['result']), receipt_only=True)
+                    raise Rejected('PRICE_COMMAND_CHANGED', 'Compare the original batch receipt')
             runtime = Path(runtime_root).resolve() / 'price' / uuid.uuid4().hex
             bridge = build_price_bridge(runtime, command_id or ('price-view-' + uuid.uuid4().hex), meta, profile)
             if operation == 'controls':
@@ -277,12 +291,6 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
             baseline = indexed_summary(initial)
             results = []
             targets = {}
-            signature = digest(dict(project_id=project_id, items=items))
-            prior = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
-            if prior:
-                if prior['request_digest'] == signature and prior['phase'] == 'readback_verified':
-                    return dict(json.loads(prior['result']), receipt_only=True)
-                raise Rejected('PRICE_COMMAND_CHANGED', 'Compare the original batch receipt')
             for item, (key, price, source) in zip(items, reviewed):
                 candidates = [(identity, row) for identity, row in baseline.items() if identity[:5] == key
                               and matches_current_price(item, row)]
@@ -312,7 +320,8 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
             manager.validate_session(ctx)
             intent = 'intent.' + uuid.uuid4().hex
             proof = store.put_evidence(project_id, ctx.session_id, 'native_price_batch_preflight',
-                dict(capture=initial, requests=items, identities=list(targets), intent_id=intent))
+                dict(capture=initial, requests=items, identities=list(targets), intent_id=intent,
+                     native_direct=native_direct))
             result = dict(command_id=command_id, status='armed_unknown', preflight_evidence_id=proof,
                           runtime=str(runtime))
             with store._transaction():
@@ -354,6 +363,9 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                     else:
                         raise ValueError('Could not verify the application view or price confirmation')
                 if controls.get('modal') == '确认':
+                    # Persist before dispatch, even if the client exits without writing an IPC result.
+                    result['confirmation_runtime'] = str(runtime)
+                    save_result(store, result)
                     dispatch = bridge.call('price.confirm', intent)
                     wait_for_price_modal(bridge, wanted=None)
                 bridge.call('price.view', expected_target=dict(view='人材机汇总'))
@@ -398,6 +410,38 @@ def record_price_batch(store, project_id, ctx, result, capture, observed, change
     return result
 
 
+def original_direct_receipt(records, runtime, ctx, command_id, before, baseline, changes):
+    """Bind source normalization to exactly one direct action and both native files."""
+    direct = [record for record in records if record.get('operation') == 'price.direct']
+    if not direct and not before.get('native_direct'):
+        return None
+    if (len(direct) != 1 or len(changes) != 1 or len(before['requests']) != 1
+            or before.get('native_direct') is False or any(r.get('operation') == 'price.confirm' for r in records)):
+        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Expected exactly one original direct price operation')
+    key, (price, source) = next(iter(changes.items()))
+    target = dict(row=baseline[key], price=price, source=source, replace='expected_current' in before['requests'][0])
+    record = direct[0]
+    request, receipt = record.get('request'), record.get('receipt')
+    if (not isinstance(request, dict) or not isinstance(receipt, dict)
+            or request.get('operation') != 'price.direct' or request.get('command_id') != command_id
+            or request.get('outer_intent_id') != before['intent_id'] or request.get('expected_target') != target
+            or any(part.get('pid') != ctx.pid for part in (record, request, receipt))
+            or any(part.get('created_filetime') != ctx.created_filetime for part in (request, receipt))
+            or receipt.get('callback_on_app_thread') is not True or receipt.get('business_dispatches') != 1
+            or not isinstance(request.get('nonce'), str) or not re.fullmatch('[0-9a-f]{32}', request['nonce'])
+            or receipt.get('nonce') != request['nonce']):
+        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original direct price identity or receipt differs')
+    base = Path(runtime) / 'build' / request['nonce']
+    try:
+        intent = json.loads(base.with_suffix('.native.intent').read_bytes())
+        response = json.loads(base.with_suffix('.json').read_bytes())
+    except (OSError, ValueError) as exc:
+        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original native price evidence unavailable') from exc
+    if intent != request or response != receipt:
+        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Native and client price evidence disagree')
+    return receipt
+
+
 def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=False):
     with closing(Ledger(state)) as store:
         initialize_commands(store)
@@ -411,6 +455,8 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
             meta = json.loads(project['metadata'])
             ctx = SessionContext(**meta['session'])
             result = json.loads(entry['result'])
+            if result.get('command_id') != command_id or ctx.project_id != entry['project_id']:
+                raise Rejected('PRICE_EVIDENCE_MISMATCH', 'The original project and command are required')
             proof = store.read_evidence(result['preflight_evidence_id'], ctx.project_id)
             before = proof['data']
             if proof['kind'] == 'native_price_batch_preflight':
@@ -420,7 +466,6 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                 manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile_path(ctx.profile_id)))
                 path = Path(meta['workcopy_path'])
                 disk = manager.inspect_saved_open_identity(ctx, file_sha256(path), allow_disabled_window=confirm_staged)
-                bridge = load_bridge(Path(result['runtime']))
                 baseline = indexed_summary(before['capture'])
                 changes = {}
                 quotes = {}
@@ -431,14 +476,40 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                         raise Rejected('PRICE_EVIDENCE_MISMATCH', 'The original reviewed row is required')
                     changes[identity] = price, source
                     quotes[identity] = item['quote']
+                # Some GCCP builds normalize a direct setter's editable source to
+                # 自行询价. Accept it only when proven by the original direct receipt;
+                # the supplier and price evidence stay in the reviewed request.
+                records = [json.loads(Path(record).read_text(encoding='utf-8'))
+                           for record in result.get('ipc_records', [])]
+                direct = original_direct_receipt(records, result['runtime'], ctx, command_id, before, baseline, changes)
+                blocked = result.get('error') in ('Native request blocked: direct_price_setter_rejected',
+                                                  'Native request blocked: direct_price_index_changed')
+                if blocked and (not direct or direct.get('status') != 'blocked'
+                                or direct.get('error') != result['error'].split(': ')[-1]):
+                    raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original direct setter rejection required')
+                if direct and not blocked and (direct.get('status') != 'observed' or direct.get('error')):
+                    raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Direct receipt did not verify the operation')
+                if (direct and not blocked and direct.get('setter_accepted') is True
+                        and direct.get('source_readback') == '自行询价'):
+                    identity, (price, _) = next(iter(changes.items()))
+                    changes[identity] = price, '自行询价'
+                    result['quote_source_retained_in_evidence'] = True
+                if confirm_staged:
+                    if direct or result.get('confirmation_runtime') or any(r['operation'] == 'price.confirm' for r in records):
+                        raise Rejected('PRICE_COMMIT_ALREADY_ARMED', 'No pending assistant confirmation allowed')
+                    selections = [r['request'] for r in records if r['operation'] == 'price.select']
+                    expected = [dict(row=baseline[key], replace='expected_current' in item)
+                                for key, item in zip(changes, before['requests'], strict=True)]
+                    if (not selections or [s.get('expected_target') for s in selections] != expected
+                            or any(s.get('command_id') != command_id or s.get('operation') != 'price.select'
+                                   or s.get('pid') != ctx.pid or s.get('created_filetime') != ctx.created_filetime
+                                   for s in selections)):
+                        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original assistant selections required')
+                bridge = load_bridge(Path(result['runtime']))
                 if confirm_staged:
                     manager.validate_session(ctx)
                     verify_price_batch(baseline, indexed_summary(bridge.call('inspect')), changes, staged=True,
                                        quote_metadata=quotes)
-                    if result.get('confirmation_runtime') or any(
-                            json.loads(Path(record).read_text(encoding='utf-8'))['operation'] == 'price.confirm'
-                            for record in result.get('ipc_records', [])):
-                        raise Rejected('PRICE_COMMIT_ALREADY_ARMED', 'Inspect the original confirmation without replay')
                     result['confirmation_runtime'] = result['runtime']
                     save_result(store, result)
                     controls = bridge.call('price.controls')
@@ -460,13 +531,7 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                 if refresh_view and not bridge.call('price.controls').get('modal'):
                     remaining = [key for key in changes if snapshot.get(key) == baseline[key]]
                 completed = {key: value for key, value in changes.items() if key not in remaining}
-                if result.get('error') in ('Native request blocked: direct_price_setter_rejected',
-                                           'Native request blocked: direct_price_index_changed'):
-                    direct = [json.loads(Path(record).read_text(encoding='utf-8'))
-                              for record in result.get('ipc_records', [])]
-                    direct = [record for record in direct if record.get('operation') == 'price.direct']
-                    if len(direct) != 1 or direct[0].get('receipt', {}).get('business_dispatches') != 1:
-                        raise Rejected('PRICE_EVIDENCE_MISMATCH', 'Original direct setter dispatch required')
+                if blocked:
                     for key, (price, source) in list(completed.items()):
                         row = snapshot.get(key)
                         if row and Decimal(row[6]) == Decimal(price) and row[8] == '自行询价':

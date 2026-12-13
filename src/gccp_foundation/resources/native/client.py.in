@@ -55,7 +55,9 @@ class NativeBridge:
                 if not (BUILD/(previous['nonce']+'.json')).exists():raise RuntimeError('Prior native request unresolved; never overwrite or replay')
                 write_new(BUILD/'request.next.json',request);os.replace(BUILD/'request.next.json',BUILD/'request.json')
             else:write_new(BUILD/'request.json',request)
-            module=[m for m in current if Path(m['path']).resolve()==DLL.resolve()]
+            # Resolve the same target once per enumeration, still compare every canonical path.
+            canonical=DLL.resolve(strict=True)
+            module=[m for m in current if Path(m['path']).resolve()==canonical]
             if not module:
                 local=K.GetProcAddress(K.GetModuleHandleW('kernel32.dll'),b'LoadLibraryW');owner_module=W.HMODULE()
                 if not local or not K.GetModuleHandleExW(6,local,C.byref(owner_module)):raise C.WinError(C.get_last_error())
@@ -67,11 +69,13 @@ class NativeBridge:
                 n=C.c_size_t();buffer=C.create_string_buffer(payload)
                 if not K.WriteProcessMemory(handle,allocation,buffer,len(payload),C.byref(n)) or n.value!=len(payload):raise C.WinError(C.get_last_error())
                 record['load']=call_once(handle,remote[0]['base']+local-owner_module.value,allocation);loaded=True
-                module=[m for m in modules(handle) if Path(m['path']).resolve()==DLL.resolve()]
+                canonical=DLL.resolve(strict=True)
+                module=[m for m in modules(handle) if Path(m['path']).resolve()==canonical]
             if len(module)!=1:raise RuntimeError('Load outcome unknown; no reload')
             record['initialize']=call_once(handle,module[0]['base']+self.rva,None)
             if record['initialize']['exit_code']!=1:raise RuntimeError('Native entry refused; no repeat')
             receipt=BUILD/(nonce+'.json');deadline=time.monotonic()+timeout
+            delay=.015
             while not receipt.exists() and time.monotonic()<deadline:
                 # Read-only wait for this exact nonce, not a new request.
                 alive=W.DWORD()
@@ -80,7 +84,8 @@ class NativeBridge:
                 if alive.value!=259:
                     record['target_exit_code']=f'0x{alive.value:08X}'
                     raise RuntimeError(f'Target exited during {operation} ({record["target_exit_code"]}); no replay')
-                time.sleep(.2)
+                time.sleep(delay)
+                delay=min(.2,delay*1.5)
             if not receipt.exists():raise TimeoutError('Native result pending/unknown; no repeat')
             result=json.loads(receipt.read_text(encoding='utf-8'));record['receipt']=result
             if result.get('nonce')!=nonce or result.get('pid')!=PID or result.get('status')!='observed':raise ValueError('Native request blocked: '+str(result.get('error')))

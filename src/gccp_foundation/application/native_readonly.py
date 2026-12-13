@@ -1,6 +1,5 @@
 """Separate, fail-closed open-document observation; never grants write readiness."""
 from dataclasses import asdict
-import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -10,7 +9,7 @@ import configparser
 import re
 from time import perf_counter_ns
 
-from .native_cli import Rejected
+from .native_cli import Rejected, digest
 from .native_build import TEMPLATES, profile_path, compile_bridge
 from .native_runtime import render_transport
 from .ports import SessionContext
@@ -91,12 +90,74 @@ def is_unique_budget(capture):
                for model in capture['tables']) == 1
 
 
-def navigate_unit_budget(bridge, path):
+def budget_view(capture):
+    if not is_unique_budget(capture):
+        raise Rejected('READ_VIEW_SCHEMA_UNSUPPORTED', 'Expected one complete budget')
+    model = next(t for t in capture['tables'] if BUDGET_HEADERS <= set(t['headers']))
+    seen = set()
+    for row in model['rows']:
+        path = row['row_path_session_only']
+        if (path in seen or row['depth'] != path.count('/')-1 or len(row['values']) != len(model['headers'])
+                or not all(isinstance(v, str) for v in row['values'])):
+            raise Rejected('READ_VIEW_SCHEMA_UNSUPPORTED', 'Malformed or duplicate budget path')
+        seen.add(path)
+    return model
+
+
+def table_content(capture):
+    return sorted(digest([t['headers'],t['rows']]) for t in capture['tables'])
+
+
+def unit_delta(old, new):
+    left, right = budget_view(old), budget_view(new)
+    a = [row['row_path_session_only'] for row in left['rows']]
+    b = [row['row_path_session_only'] for row in right['rows']]
+    if left['headers'] != right['headers'] or a != b:
+        return dict(status='structure_changed', before_rows=len(a), after_rows=len(b), cells=None)
+    cells = [dict(path=x['row_path_session_only'], column=i, header=left['headers'][i], old=value, new=other)
+             for x, y in zip(left['rows'], right['rows'], strict=True)
+             for i, (value, other) in enumerate(zip(x['values'], y['values'], strict=True)) if value != other]
+    return dict(status='changed' if cells else 'unchanged', cells=cells, changed_cells=len(cells))
+
+
+def comparison_inputs(file, document):
+    source = json.loads(file.read_text(encoding='utf-8-sig'))
+    data = source['data']
+    if (source.get('status') != 'ok' or data.get('business_dispatches') != 0
+            or data.get('capabilities', {}).get('write') is not False
+            or Path(data['document']).resolve() != document):
+        raise Rejected('READ_REFERENCE_INVALID', 'Use a previous complete read-open result from this document')
+    paths = [b['navigation']['selected_path'] for b in data['budgets']]
+    validate_unit_paths(paths)
+    references = {}
+    for path, item in zip(paths, data['budgets'], strict=True):
+        cap = item['capture']
+        if (cap.get('business_dispatches') != 0 or cap.get('status') != 'observed'
+                or cap.get('callback_on_app_thread') is not True or cap.get('active_menu_actions')
+                or not all(t['complete'] for t in cap['tables'])):
+            raise Rejected('READ_REFERENCE_INVALID', 'Reference observations are incomplete')
+        verify_selected_unit(cap, path)
+        budget_view(cap)
+        references[tuple(path)] = cap
+    return paths, references
+
+
+def navigate_unit_budget(bridge, path, *, reference=None, allow_inline=False):
     """Go through the exact tree before locating the budget tab. Never acquires write readiness."""
-    tree = bridge.call('read.navigate', expected_target=dict(unit_path=path, tab='', ribbon=''))
-    capture = bridge.call('inspect', timeout=30)
-    if tree.get('selected_path') != path or not tree.get('application_selection_changed'):
+    target = dict(unit_path=path, tab='', ribbon='')
+    if reference is not None and allow_inline:
+        target['compare_budget'] = True
+    tree = bridge.call('read.navigate', expected_target=target)
+    if (tree.get('selected_path') != path or not tree.get('application_selection_changed')
+            or tree.get('business_dispatches') != 0 or tree.get('callback_on_app_thread') is not True):
         raise Rejected('READ_UNIT_PATH_NOT_VERIFIED', 'The native tree selection was not verified')
+    if (reference is not None and allow_inline and tree.get('unit_budget_snapshot') is True
+            and tree.get('status') == 'observed' and not tree.get('active_menu_actions')
+            and all(t['complete'] for t in tree['tables']) and table_content(tree) == table_content(reference)):
+        verify_selected_unit(tree, path)
+        return dict(selected_path=path, selected_tab='预算书', application_selection_changed=True,
+                    readback='inline_match'), tree
+    capture = bridge.call('inspect', timeout=30)
     verify_selected_unit(capture, path)
     if not is_unique_budget(capture):
         tabs = capture.get('navigation_inventory', {}).get('tabs', [])
@@ -104,7 +165,8 @@ def navigate_unit_budget(bridge, path):
             raise Rejected('READ_UNIT_BUDGET_TAB_NOT_UNIQUE',
                            'The unit is selected but the budget tab is unavailable or ambiguous; do not bind')
         tab = bridge.call('read.navigate', expected_target=dict(unit_path=[], tab='预算书', ribbon=''))
-        if tab.get('selected_tab') != '预算书':
+        if (tab.get('selected_tab') != '预算书' or tab.get('business_dispatches') != 0
+                or tab.get('callback_on_app_thread') is not True):
             raise Rejected('READ_UNIT_BUDGET_TAB_NOT_VERIFIED', 'The native budget tab was not verified')
         capture = bridge.call('inspect', timeout=30)
         verify_selected_unit(capture, path)
@@ -113,7 +175,31 @@ def navigate_unit_budget(bridge, path):
     return dict(selected_path=path, selected_tab='预算书', application_selection_changed=True), capture
 
 
-def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None, unit_budget=None):
+def read_unit_paths(path):
+    paths = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(paths, list):
+        raise Rejected('READ_UNIT_BATCH_INVALID', 'Expected a JSON array of full unit paths')
+    return paths
+
+
+def validate_unit_paths(paths):
+    # One tree selection + snapshot, at most one tab selection + snapshot. 48 calls per bridge.
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 12:
+        raise Rejected('READ_UNIT_BATCH_INVALID', 'Provide 1 to 12 unit paths')
+    seen = set()
+    for path in paths:
+        if (not isinstance(path, list) or not 2 <= len(path) <= 12
+                or any(not isinstance(name, str) or not name.strip() or len(name) > 160
+                       or any(ord(c) < 32 for c in name) for name in path)):
+            raise Rejected('READ_UNIT_PATH_INVALID', 'Provide the exact project and each child level')
+        if tuple(path) in seen:
+            raise Rejected('READ_UNIT_BATCH_INVALID', 'Duplicate unit path')
+        seen.add(tuple(path))
+
+
+def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None,
+              unit_budget=None, unit_budgets=None, session=None, compare_units=None, estimate_review=False,
+              recheck_estimate=None):
     started = perf_counter_ns()
     previous = started
     timing = {}
@@ -121,18 +207,28 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     def stage(label):
         nonlocal previous
         now = perf_counter_ns()
-        timing[label] = round((now - previous) / 1_000_000, 2)
+        timing[label] = round(timing.get(label, 0) + (now - previous) / 1_000_000, 2)
         previous = now
 
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256):
         raise Rejected('DISK_DIGEST_INVALID', 'Expected SHA256 must contain 64 hex characters')
-    if sum(bool(x) for x in (unit_path, tab, ribbon, unit_budget)) > 1:
+    targets = (unit_path, tab, ribbon, unit_budget, unit_budgets, session, compare_units, recheck_estimate)
+    if sum(x is not None for x in targets) + int(estimate_review) > 1:
         raise Rejected('READ_NAVIGATION_AMBIGUOUS', 'Select one navigation target per observed step')
-    if unit_budget is not None and (not 2 <= len(unit_budget) <= 12
-            or any(not isinstance(name, str) or not name.strip() or len(name) > 160
-                   or any(ord(c) < 32 for c in name) for name in unit_budget)):
-        raise Rejected('READ_UNIT_PATH_INVALID', 'Repeat --unit-budget for the exact project and each child level')
+    if unit_budget is not None or unit_budgets is not None:
+        validate_unit_paths(unit_budgets if unit_budgets is not None else [unit_budget])
     path = workcopy.resolve(strict=True)
+    prior = None
+    if recheck_estimate is not None:
+        from .native_estimate_review import previous_review
+        prior = previous_review(recheck_estimate, path)
+    references = {}
+    if compare_units is not None:
+        try:
+            unit_budgets, references = comparison_inputs(compare_units, path)
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise Rejected('READ_REFERENCE_INVALID', 'Incomplete read-open result') from exc
+    fingerprints = [table_content(c) for c in references.values()]
     if file_sha256(path) != expected_sha256.lower():
         raise Rejected('READ_FILE_CHANGED', 'Reviewed SHA256 mismatch')
     fmt = document_format(path)
@@ -150,6 +246,8 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     files = render_transport(TEMPLATES, directory, 'read-' + uuid.uuid4().hex,
                              asdict(ctx), profile_file, window['title'])
     files['operations.h'] = (TEMPLATES / 'readonly.h').read_text(encoding='utf-8')
+    if references or prior or session is not None:
+        files['operations.h'] = '#define GCCP_COMPARE_UNITS\n' + files['operations.h']
     for name, content in files.items():
         (directory / name).write_text(content, encoding='utf-8')
     compile_bridge(directory)
@@ -158,33 +256,79 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     spec.loader.exec_module(module)
     bridge = module.NativeBridge()
     stage('bridge_prepare')
-    navigation = None
-    if unit_budget:
-        navigation, capture = navigate_unit_budget(bridge, unit_budget)
+
+    def verify_host():
+        window_after, process_after = unique_window(desktop, profile, path)
+        if (window_after != window or process_after['created_filetime'] != proc['created_filetime']
+                or process_after['pid'] != proc['pid'] or file_identity(path) != identity
+                or file_sha256(path) != expected_sha256.lower()):
+            raise Rejected('READ_IDENTITY_CHANGED', 'Document or process changed')
+        profile.verify()
+
+    def observe(target):
+        navigation = None
+        if target:
+            reference = references.get(tuple(target))
+            unique = reference is not None and fingerprints.count(table_content(reference)) == 1
+            navigation, capture = navigate_unit_budget(bridge, target, reference=reference, allow_inline=unique)
+        else:
+            if unit_path or tab or ribbon:
+                navigation = bridge.call('read.navigate', expected_target=dict(
+                    unit_path=unit_path or [], tab=tab or '', ribbon=ribbon or ''))
+            capture = bridge.call('inspect', timeout=30)
+        stage('view_navigation_and_snapshot')
+        verify_host()
+        if (capture['pid'] != ctx.pid or capture['created_filetime'] != ctx.created_filetime
+                or capture.get('callback_on_app_thread') is not True or capture.get('business_dispatches') != 0):
+            raise Rejected('READ_IDENTITY_CHANGED', 'Document, process or observation context changed')
+        if any(not table['complete'] for table in capture['tables']):
+            raise Rejected('READ_TABLE_INCOMPLETE', 'Table exceeded observation bounds; partial data is not certified')
+        validate_view_schema(tab, capture)
+        schemas = [t['headers'] for t in capture['tables']]
+        live = dict(labels=capture.get('navigation_inventory', {}).get('labels', []), schemas=schemas,
+                    library_source='live labels; profile library is not project authority')
+        stage('identity_and_schema_readback')
+        return dict(navigation=navigation, capture=capture, live_context=live)
+
+    def estimate(base):
+        from .native_estimate_review import review
+        return review(bridge, observe, verify_host, ctx, fmt['overview'], base)
+
+    if session is not None:
+        def session_review(base):
+            return dict(document=str(path), file_id=identity, sha256=expected_sha256.lower(), format=fmt,
+                        capabilities=dict(read=True, estimate_review=True, write=False), **estimate(base))
+        return session(verify_host, observe, bridge.records, dict(document=str(path), file_id=identity,
+                       sha256=expected_sha256.lower(), profile=profile.profile_id, session_id=ctx.session_id,
+                       write=False, runtime=str(directory), setup_ms=round((previous-started)/1_000_000)), session_review)
+    if estimate_review or prior:
+        payload = estimate(prior)
+        stage('estimate_reconciliation')
+        capabilities = dict(read=True, estimate_review=True, write=False)
+    elif unit_budgets is None:
+        payload = observe(unit_budget)
+        schemas = payload['live_context']['schemas']
+        capabilities = dict(read=True, table_count=len(schemas), budget=any('工程量表达式' in h for h in schemas),
+                            navigate=['exact tree path', 'unique tab text', 'pinned ribbon page title'], write=False,
+                            unsupported='Unknown hosts/formats; unnamed, ambiguous or unavailable views')
     else:
-        if unit_path or tab or ribbon:
-            navigation = bridge.call('read.navigate', expected_target=dict(unit_path=unit_path or [], tab=tab or '', ribbon=ribbon or ''))
-        capture = bridge.call('inspect', timeout=30)
-    stage('view_navigation_and_snapshot')
-    window_after, process_after = unique_window(desktop, profile, path)
-    if (window_after != window or process_after['created_filetime'] != proc['created_filetime']
-            or file_identity(path) != identity or file_sha256(path) != expected_sha256.lower()
-            or capture['pid'] != ctx.pid or capture['created_filetime'] != ctx.created_filetime):
-        raise Rejected('READ_IDENTITY_CHANGED', 'Document/window/process changed during observation')
-    profile.verify()
-    if any(not table['complete'] for table in capture['tables']):
-        raise Rejected('READ_TABLE_INCOMPLETE', 'Table exceeded observation bounds; partial data is not certified')
-    validate_view_schema(tab, capture)
-    inventories = capture.get('navigation_inventory', {})
-    schemas = [t['headers'] for t in capture['tables']]
-    stage('identity_and_schema_readback')
+        budgets = []
+        for index, target in enumerate(unit_budgets, 1):
+            start, first = previous, len(bridge.records)
+            try:
+                item = observe(target)
+                if references:
+                    item['navigation'].setdefault('readback', 'independent')
+                    item['comparison'] = unit_delta(references[tuple(target)], item['capture'])
+            except (ValueError, OSError, RuntimeError, KeyError) as exc:
+                code = getattr(exc, 'code', 'READ_UNIT_OBSERVATION_FAILED')
+                raise Rejected(code, f'Unit {index}/{len(unit_budgets)} failed ({exc}). Runtime {directory}') from exc
+            item.update(timing_ms=round((previous - start) / 1_000_000, 2), ipc_records=bridge.records[first:])
+            budgets.append(item)
+        payload = dict(budgets=budgets, unit_count=len(budgets))
+        capabilities = dict(read=True, budget=True, write=False)
     timing['total'] = round((previous - started) / 1_000_000, 2)
     return dict(document=str(path), sha256=expected_sha256.lower(), file_id=identity, format=fmt,
-                live_context=dict(labels=inventories.get('labels', []), schemas=schemas,
-                                  library_source='live labels; profile library is not project authority'),
                 host=dict(executable=proc['executable'], profile=profile.profile_id, components=components),
-                capabilities=dict(read=True, table_count=len(schemas), budget=any('工程量表达式' in h for h in schemas),
-                                  navigate=['exact tree path', 'unique tab text', 'pinned ribbon page title'], write=False,
-                                  unsupported='Unknown hosts/formats; unnamed, ambiguous or unavailable views'),
-                navigation=navigation, capture=capture, ipc_records=bridge.records,
-                timing_ms=timing, business_dispatches=0)
+                capabilities=capabilities, ipc_records=bridge.records, timing_ms=timing, business_dispatches=0,
+                **payload)

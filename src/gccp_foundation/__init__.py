@@ -1,3 +1,3 @@
 """Native GCCP7 CLI preview. Import has no desktop side effects."""
 
-__version__ = "0.3.6"
+__version__ = "0.5.0"

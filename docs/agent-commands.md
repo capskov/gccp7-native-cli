@@ -2,6 +2,8 @@
 
 按操作查看本页对应条目。精确参数以本机 `--help` 为准，亦见[参数参考](command-reference.md)。写数量前读[数量输入与回读](quantity-input.md)，不要把定额显示量当输入。
 
+整批任务先看[选路条件](estimating/efficiency.md)。命令受阻时核对[原回执](diagnostics.md)，不得改走界面写入。
+
 **输入**为操作者确认的测试工程、定额身份、工程量或删除模式。**输出**为 UTF-8 JSON 和本地回执。Agent 可以选用命令并解释结果，CLI 负责真实操作、版本检查和防重复。
 
 | 目标 | 命令 | 先决条件 | 工程影响 |
@@ -9,13 +11,29 @@
 | 检查本机 | `gccp doctor` | 配置 MSVC、Windows SDK、Qt，已装匹配的 GCCP7 | 无 |
 | 绑定项目 | `gccp bind` | 已打开测试副本、明确路径和 SHA256 | 加载只读观察器，写本地绑定和回执 |
 | 查预算和工料机 | `gccp native-inspect` | 绑定返回的 inspector | 只读 |
+| 按路径或全预算核查工料机 | [gccp quota-resources](quantity-workflow.md) | 同一绑定、完整快照及磁盘摘要、选中定额、工料机页已显示 | 只读导航并复原预算选区，汇总精确资源身份和价差 |
+| 解析业务身份和预演合价 | [gccp quota-quantity-plan](quantity-workflow.md) | 预算快照、工程号、文件摘要、1 至 20 行请求 | 离线预测每步预算，生成可审清单 |
+| 连续读现场、查询快照和核对变化 | [gccp read-open --session](read-session.md) | 明确文件、SHA256、运行目录和 UTF-8 请求流 | 只读，可按完整路径切换单位 |
+| 跨单位复查 | [gccp read-open --compare-units](estimate-workflow.md) | 同一工作副本上一次多单位完整结果 | 只读，停在最后一个单位 |
+| 核对概算总价、费用与缺价 | [gccp read-open --estimate-review 或 --recheck-estimate](estimate-check.md) | 单一单项下完整单位预算，汇总为所有人材机 | 只读切页会重建控件。先完成待保存批次 |
+| 追溯造价变化 | [gccp estimate-report](estimate-check.md) | 一至两份完整核查结果，可附已审计划或原批次证据 | 离线复核，无现场操作 |
+| 改编已有模板 | [gccp estimate-report --template-review](estimate-check.md) | 同一工作副本的完整联查快照，可用 --compare-with 指定改编前快照 | 追溯仅有一处引用的主材，对照显示取费设置、市场价、价源和新增缺价 |
+| 按整份目标清单规划 | [gccp template-plan](template-plan.md) | 完整联查快照，目标请求或 --draft；核验已完成阶段时提供原账本 | 离线比较四条路线，编排改量和补套，核验首批后重算剩余任务。不会写入或删除 |
+| 核对两版工程量清单 | [gccp quota-revision](estimate-workflow.md) | 两份六列 CSV，可选历史映射与快照 | 离线生成待审草稿、差异或预演计划 |
+| 改量并审计，按批次另行保存 | [gccp quota-quantity-batch --audit 和 project-save --after-batch](estimate-workflow.md) | 同一预算、已审计划和原账本 | 批量改量，单独保存整个副本 |
+| 复核已完成批次并生成恢复建议 | [gccp quota-quantity-audit](read-session.md) | 原账本、工程号、命令号、完整结果快照、原始运行文件 | 离线，无派发，无保存 |
 | 查软件实际候选 | `gccp quota-candidates` | 已绑定工程、当前北京 2025 库、准确编号或 `--vendor-id` | 打开并关闭查询面板，无业务写入 |
+| 成组查项、找已有变体 | [quota-candidates --vendor-ids](catalog-workflow.md#成组查项与套后复核) | 同一绑定，随包索引的 1 至 20 个不同原厂 ID | 一次开窗，按组查全专业，返回待复核已有行和账本证据号 |
+| 同单位跨分部套项、填量和核价 | [runtime-prepare / quota-run --section-items](section-run.md) | 1 至 5 项、同一完整预算、候选证据、审核摘要 | 逐项核验后推进，默认不保存，可离线核验中断位置和造价变化 |
+| 用批查证据套一项并核价 | [quota-run --candidate-evidence --audit](catalog-workflow.md#成组查项与套后复核) | 同一工程和会话，一个已审 ID，按免保存流程执行 | 仍独立核对锚点和现场候选。落账后用三份证据核量、合价及工料机 |
+| 离线复核已套项 | `gccp command-status --audit-insert` | 原账本和已完成、免保存的套项命令号 | 只读历史证据，当前现场可能已变 |
 | 查定额索引 | `gccp catalog search` | 随 CLI 安装的北京 2025 原厂索引 | 只读，可用 `catalog inspect` 核对来源与条数 |
 | 重新导出原厂子目索引 | `gccp catalog vendor-index --library-root ... --output ...` | 本机安装的北京 2025 概算库目录 | 只读安装库，另建 JSON |
 | 预检套项 | `gccp runtime-prepare` | 复用 `quota-run` 的工程、父项、候选、数量和命令号参数 | 生成原生运行包和请求，可查看 `anchor_check`，零定额业务派发 |
 | 套入并填量 | `gccp quota-run` | 原厂 `--vendor-id` 或精确候选、父项 ID 或分部路径、数量和 command_id | 核对现场、插入、填量、读回。分部路径自动免主动保存，顶层常规套项请加 `--no-save` |
 | 复用已套定额 | `gccp quota-clone` | 整个项目中选中普通定额父行，工料机显示开启，指定未定价且未锁量的主材 | 原生复制一次，在同一分部向下追加 1 至 5 条并逐条改名、填量、读回。见[定额复用](quota-reuse.md) |
-| 核查复用候选 | `gccp quota-reuse-plan` | 成功的只读快照和计划 JSON | 比对已有定额和源主材，返回需核对的重复候选，无业务写入 |
+| 用已有概算筛选待查主材 | [gccp quota-reuse-plan --estimate](quota-reuse.md) | 完整联查、单位全路径和变体请求，可给原工程号与多份绑定扫描 | 离线合并证据、缩小明细读取范围，不导出写入计划 |
+| 核查复用候选 | [gccp quota-reuse-plan](quota-reuse.md) | 只读快照和计划 JSON，成组核查另给同一预算的 quota-resources、工程号和文件摘要 | 可起草多定额变体，精确核对主材，导出已有行的改量计划。复制候选另审，全程离线 |
 | 补充零价子目 | `gccp quota-supplement` | 整个项目视图、选中目标分部内的直接子目，或用 `--navigate-anchor` | 打开原生表单、填写并提交一条补充子目，回读整份预算，无保存派发 |
 | 短距离顶进换算 | `gccp quota-short-drive-factor` | 整个项目视图、准确选中 `11-34`、标准换算页、工程量至多 60 m | 勾选内置人工及机械系数 1.15，检查主材与整份预算，无保存派发 |
 | 调价后刷新绑定 | `gccp bind --refresh-from-inspector ... --accept-price-updates` | 原进程和账本、操作者确认调价、整个项目视图、新保存文件的 SHA-256 | 核对同一预算，接受价格字段变化，保留新观察器 |
@@ -29,6 +47,7 @@
 | 切换单位工程预算 | `gccp unit-select` | 完整项目名称、单位工程名称和该预算内已知的一个顶层分部名称 | 切换后核对目标分部，业务写入为零 |
 | 取消改量清空明细提示 | `gccp quota-quantity-cancel` | 原待核对的改量命令号和对应的广联达提示 | 只按提示中的“否”，回读原预算后关闭待核对状态 |
 | 修改已有定额工程量 | `gccp quota-quantity` | 已绑定工程、行路径、编码、名称、单位、备注、原表达式、新工程量和命令号 | 修改表达式，读回工程量及其余预算行，可加 `--check-only`，无需保存 |
+| 批量修改已有数字工程量 | [gccp quota-quantity-batch](quantity-batch.md) | 同一绑定、当前磁盘摘要、完整快照、1 至 20 行已审定的自然量或已审计划 | 一次编译，依次派发，逐行读回。出错即停，已完成行保留，不主动保存 |
 | 核对或关闭原生查询窗 | `gccp quota-candidates --query-status`、`--close-query` | 原工程绑定 | 核对唯一查询窗，关闭后校验预算不变 |
 | 保存当前工程 | `gccp project-save` | 已绑定、已完成预算复核、无未决命令，原生保存动作唯一可用 | 派发一次保存，核对原路径文件 SHA-256、CRC 和同进程预算，可先加 `--check-only` |
 | 查执行结果 | `gccp command-status` | 原账本和原 command_id | 读本地回执 |
@@ -52,11 +71,27 @@ gccp read-open --workcopy $estimate --expected-sha256 $sha --runtime-root $runti
 
 该入口先核对并选择唯一工程树路径，然后在必要时打开唯一可用的“预算书”，再次回读当前单位和预算表。重复标签、树路径不唯一或表结构未证实时停止，不猜选第一个标签。成功回执仍为 `write: false`；进入该视图并核对预算锚点后，才按既有流程绑定写入。原 `--tab` 还是明确、单独的导航动作。
 
+### 一次核查多个单位
+
+从同一工程的只读树清单取 1 至 12 条不同的完整路径，将 UTF-8 JSON 保存为 `units.json`。每条路径有 2 至 12 层。以下名称仅为示例。
+
+```json
+[["工程全名","单项工程全名","管网工程"],["工程全名","单项工程全名","顶管工程"]]
+```
+
+```powershell
+gccp read-open --workcopy $estimate --expected-sha256 $sha --runtime-root $runtime --unit-budgets .\units.json
+```
+
+核对 `data.unit_count` 和按输入顺序返回的 `data.budgets[]`。每项含 `navigation.selected_path`、`capture.tables`、`live_context`、`ipc_records` 和本项毫秒耗时。总耗时见 `data.timing_ms`。批读没有顶层 `capture`，只读结果不能用于授权写入。已有只识别单份快照的流程继续使用 `--unit-budget`。
+
+读取会改变当前选区，成功后停在最后一份预算。读取期间请勿并行切换工程、编辑或保存。各份快照按顺序取得，不保证同时点一致。失败后停止，检查报错序号、运行目录、当前视图和原文件身份，先前读到的部分不作为成功批次返回。
+
 ## 人材机载价
 
 `price-view` 保留原完整 rows，并另返回 `missing_price_rows`（正用量且市场价为零或空白，包括锁价行）以及 `unclassified_price_rows`（字段异常需人工核对）。预算书补充子目的零单价不一定出现在人材机汇总，须另外核预算书；不把锁价、停计或无报价擅自改成有效报价。
 
-在人材机汇总页选“全部”，用 `bind --price-summary` 绑定，再用 `price-view` 取完整清单。只为正用量、未锁定、市场价为零的行准备报价。
+已有完整概算联查时，用 [price-plan --estimate](section-run.md#跨单位一次取价) 在本地为全部单位准备候选。单单位现场取价时，在人材机汇总页选“全部”，用 `bind --price-summary` 绑定，再用 `price-view` 取完整清单。只为正用量、未锁定、市场价为零的行准备报价。
 
 - `price-catalog --package <房建缓存目录> --association <京标价协缓存目录> --market <外挂库>` 读取三个本地价源。加 `--assistant-library <新的SQLite路径>` 可生成原助手能打开的合并库。
 - `price-plan --capture <price-view的JSON> --package <房建目录> --association <京标价协目录> --market <外挂库> --tax-basis ex_tax` 按房建、京标价协、外挂顺序匹配。核对工程税价口径。用 `--aliases` 提供已审核的同单位近似候选，每条含 `target`、`quotes` 和 `reason`，可带 `preferred_brand`。选取可比报价原值，缺价项留空。
@@ -149,9 +184,13 @@ material-edit 接收 --state、--runtime-root、--project-id、--command-id、--
 - 每条固定一个命令号并保存回执。失败先用 `command-status` 区分未派发、结果未知和已核验；不要换命令号重放结果未知或已核验的条目。先回读取证，有未决状态时不要试写；只有原未决状态按诊断流程核销后才继续。
 - 左侧单位工程不止一级时，`unit-rename` 可重复传 `--unit-path`，从项目根到原名称逐级填写。先用 `--check-only` 核对；歧义或回读不符就停止。
 
+### 下载广材助手原厂信息价
+
+`gccp price-native-download --source association|construction|highway --period YYYY-MM --window-handle <实例句柄>`。三个来源分别为京标价协、房建、公路；先查本地缓存，有包直接校验，不需要窗口句柄。没有包时将广联达概算窗口放在主屏幕并最大化，运行中不要操作鼠标。命令会识别广材自己的弹层，确认专业、年份、月份和下载页，再触发一次下载；以原包落盘和报价读回为准，不写概算。可加 `--text 弯头` 回读匹配样例；完整查询用 `gccp price-catalog --source association --period YYYY-MM --text 弯头`。源的区别与限制见[操作说明](native-price-download.md)。
+
 ### 京标价协官网下载备用路径
 
-内嵌广材助手下拉框无法操作时，可从协会发布页复制官方 PDF 附件链接，用 gccp price-association-download --url <官方附件链接> --output <新PDF路径> 下载。该命令校验来源、PDF 完整性标记并回报 SHA-256，不连接或修改概算，也不把 PDF 放入广材助手原厂包目录。核对期刊、品名、规格、单位和税价后，将审核过的条目按原 --association JSON 输入供 price-plan 使用。双原厂包仍走 --period；不要把网页 PDF 冒充原厂包。
+确实无法使用原厂包、并明确需要 PDF 时，可从协会发布页复制官方 PDF 附件链接，用 gccp price-association-download --url <官方附件链接> --output <新PDF路径> 下载。该命令校验来源、PDF 完整性标记并回报 SHA-256，不连接或修改概算，也不把 PDF 放入广材助手原厂包目录。核对期刊、品名、规格、单位和税价后，将审核过的条目按原 --association JSON 输入供 price-plan 使用。双原厂包仍走 --period；不要把网页 PDF 冒充原厂包。
 
 ### 顶管竖井类比工程量
 
@@ -160,4 +199,4 @@ material-edit 接收 --state、--runtime-root、--project-id、--command-id、--
 资源报价确需按重量从元/t折到元/m时，`price-apply --native-direct` 支持显式 `unit_conversion`，给出 `kg_per_m` 和 `basis`（经核的规格和重量资料），保留原报价及税价。CLI 校核报价单位为t、待填单位为m并复算；不允许因此覆盖已有非零价。
 
 ### 公式写入：本机测试版
-`quota-formula` 在本机验证了既有白色自定义变量的四则公式。只允许已绑定、文件名以“测试版”结尾并传入准确 `--trial-sha256` 的副本。每个变量用 `--variable NAME=VALUE` 提供复核值；先打开工程量明细，CLI 对照同一单位工程里的变量、原表达式、目标定额和结果。先用 `--check-only`；实写回读校验只改该行。测试发现部分实例的 `project-save` 仍可能报 `save_action_not_unique`，此时在已验证的副本窗口按 Ctrl+S 后核对磁盘哈希，不能把写入回执当保存回执。自动新增变量、正式文件解除限制和其他版本未验收。
+`quota-formula` 在本机验证了既有白色自定义变量的四则公式。只允许已绑定、文件名以“测试版”结尾并传入准确 `--trial-sha256` 的副本。每个变量用 `--variable NAME=VALUE` 提供复核值；先打开工程量明细，CLI 对照同一单位工程里的变量、原表达式、目标定额和结果。先用 `--check-only`；实写回读校验只改该行。测试发现部分实例的 `project-save` 仍可能报 `save_action_not_unique`，此时保留现场，核对原命令和磁盘摘要，报告 CLI 保存受阻。不能用界面代存或把写入回执当保存回执。自动新增变量、正式文件解除限制和其他版本未验收。

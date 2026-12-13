@@ -16,8 +16,15 @@ def monthly_packages(root, period, *, copy_to=None):
     if not re.fullmatch(r'\d{4}-(?:0[1-9]|1[0-2])', period):
         raise ValueError('Use YYYY-MM for the native cache period')
     year, month = period.split('-')
-    stem = f'北京_XXJ_{year}_{int(month)}月'
-    paths = tuple(root / (stem + suffix) for suffix in ('', '京标价协'))
+    sources = ('', '京标价协')
+    paths = []
+    for suffix in sources:
+        candidates = [root / f'北京_XXJ_{year}_{m}月{suffix}' for m in dict.fromkeys((month, str(int(month))))]
+        found = [path for path in candidates if path.is_dir()]
+        if len(found) > 1:
+            raise ValueError('Multiple original package folders for one issue')
+        paths.append(found[0] if found else candidates[0])
+    paths = tuple(paths)
     if not all(path.is_dir() for path in paths):
         raise ValueError('Download both native information-price packages for the selected month')
     if copy_to is None:
@@ -42,14 +49,26 @@ def read_beijing_construction_prices(directory: Path):
     return read_local_price_package(directory, association=False)
 
 
-def read_local_price_package(directory, *, association):
-    suffix = '京标价协' if association else ''
+NATIVE_PRICE_SOURCES = {
+    'association': ('京标价协', '北京市建设工程招标投标和造价管理协会', '北京信息价（京标价协）'),
+    'construction': ('', '北京工程造价信息（建设工程）', '北京信息价（房建）'),
+    'highway': ('公路', '北京市公路工程指导价格', '北京信息价（公路）'),
+}
+
+
+def read_native_price_source(directory, source):
+    if source not in NATIVE_PRICE_SOURCES:
+        raise ValueError('Unsupported native price source')
+    return read_local_price_package(directory, association=source == 'association', highway=source == 'highway')
+
+
+def read_local_price_package(directory, *, association, highway=False):
+    kind = 'highway' if highway else 'association' if association else 'construction'
+    suffix, issuer, source = NATIVE_PRICE_SOURCES[kind]
     period = re.fullmatch(r'北京_XXJ_(\d{4})_(\d{1,2})月' + suffix, directory.name)
     if not period or not 1 <= int(period[2]) <= 12:
         raise ValueError('Select an unpacked Beijing construction information-price period')
     chapter = (directory / 'Chapter.dat').read_bytes()
-    issuer = '北京市建设工程招标投标和造价管理协会' if association else '北京工程造价信息（建设工程）'
-    source = '北京信息价（京标价协）' if association else '北京信息价（房建）'
     if issuer.encode() not in chapter:
         raise ValueError('The package does not identify the reviewed price publisher')
     schema = json.loads((directory / 'TableStructDefine.txt').read_text(encoding='utf-8-sig'))
@@ -93,16 +112,23 @@ def read_local_price_package(directory, *, association):
         row = record(materials)
         for quote in row['Brand']:
             try:
-                tax_included = Decimal(quote['Price'])
                 tax_excluded = Decimal(quote['PricePreTaxRate'])
             except InvalidOperation:
                 continue
-            if not all(price.is_finite() and price > 0 for price in (tax_included, tax_excluded)):
+            if not tax_excluded.is_finite() or tax_excluded <= 0:
+                continue
+            try:
+                tax_included = Decimal(quote['Price'])
+            except InvalidOperation:
+                tax_included = None
+            if tax_included is not None and (not tax_included.is_finite() or tax_included <= 0):
+                tax_included = None
+            if tax_included is None and not highway:
                 continue
             result.append(dict(code=row['ID'], material_code=quote['ID'] or row['ID'],
                                material=row['Name'], specification=row['Spec'],
                                unit=row['MainUnit'], brand=quote['BrandName'],
-                               ex_tax=format(tax_excluded, 'f'), incl_tax=format(tax_included, 'f'),
+                               ex_tax=format(tax_excluded, 'f'), incl_tax=format(tax_included, 'f') if tax_included is not None else None,
                                quote_month=f'{period[1]}-{int(period[2]):02}',
                                source=source, reference=row['NormDefaultIds'], quote_date=quote['QuoteTime']))
     return result

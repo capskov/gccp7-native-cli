@@ -5,9 +5,11 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 import zipfile
 
 from gccp_foundation.application.native_worker_support import file_sha256, wait_for_saved_workcopy
+from gccp_foundation.application.native_project_save import checked_snapshot
 from gccp_foundation.application.ports import SessionContext
 from gccp_foundation.domain.errors import ContractError
 from gccp_foundation.storage import Ledger
@@ -16,6 +18,47 @@ from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 
 class NativeSaveFileWaitTests(unittest.TestCase):
+    def test_early_detection_never_shortens_four_second_stability_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sample.GPB7'
+            path.write_bytes(b'old')
+            before = file_sha256(path)
+            sleeps = []
+
+            def tick(seconds):
+                sleeps.append(seconds)
+                if len(sleeps) in (2, 3):
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('data', str(len(sleeps)))
+
+            module = 'gccp_foundation.application.native_worker_support'
+            with patch(module+'.time.sleep', side_effect=tick), patch(module+'.time.monotonic', side_effect=lambda: sum(sleeps)):
+                result = wait_for_saved_workcopy(path, before, timeout=20, early_detection=True)
+            self.assertEqual(sleeps, [0.25, 0.5, 4, 4])
+            self.assertEqual(result, file_sha256(path))
+
+    def test_early_detection_rejects_static_corrupt_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sample.GPB7'
+            path.write_bytes(b'incomplete')
+            sleeps = []
+            module = 'gccp_foundation.application.native_worker_support'
+            with patch(module+'.time.sleep', side_effect=sleeps.append), patch(module+'.time.monotonic', side_effect=lambda: sum(sleeps)):
+                with self.assertRaises(TimeoutError):
+                    wait_for_saved_workcopy(path, '0'*64, timeout=10, early_detection=True)
+            self.assertEqual(sleeps, [4,4,2])
+
+    def test_save_check_requires_observation_from_correct_host_and_action(self):
+        ctx = SimpleNamespace(pid=1, created_filetime='b')
+        valid = dict(status='observed', pid=1, created_filetime='b', business_dispatches=0,
+                     callback_on_app_thread=True, enabled_save_action_count=1, save_action_name='ToolbarSave',
+                     tables=[{}])
+        checked_snapshot(valid, ctx, preflight=True)
+        for override in (dict(pid=2),dict(created_filetime='other'),dict(business_dispatches=1),dict(tables=[]),
+                         dict(active_menu_actions=[1]),dict(enabled_save_action_count=2),dict(save_action_name='other')):
+            with self.assertRaises(ValueError):
+                checked_snapshot(dict(valid, **override),ctx,preflight=True)
+
     def test_waits_for_complete_changed_file_and_two_matching_observations(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'workcopy.GPB7'

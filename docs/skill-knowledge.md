@@ -1,5 +1,11 @@
 # Skill 知识架构、迁移与验收
 
+## 0.4 的维护与核对
+
+主技能只决定任务范围、授权和阅读顺序。[效率手册](estimating/efficiency.md)集中维护选路条件，[案例索引](estimating/cases.md)记录失败反例及适用边界。专业、单位习惯和专题手册保留计价判断。参数和回执交给对应操作手册。历史实机记录保留当时版本，不能直接当成当前命令说明。
+
+修改入口后运行 `python tests/packaging/command_reference.py --update` 更新帮助块，复查旁注。去掉 `--update` 校验。运行 `python tests/packaging/check_skill_links.py . source` 检查路由。Windows 包还要在独立目录检查解压和安装后的技能，确认入口、文档与 wheel 来自同一版本。检查路径和帮助不等于验证模型判断或实机业务。
+
 ## 从两个入口到一个入口
 
 | 旧结构 | 统一后的去向 |

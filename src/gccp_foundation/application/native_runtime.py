@@ -17,7 +17,7 @@ from gccp_foundation.application.native_cli import (
     save_timeout_seconds,
 )
 from gccp_foundation.application.native_worker_support import project_window_prefix, table
-from gccp_foundation.application.native_build import TEMPLATES, compile_bridge, profile_path
+from gccp_foundation.application.native_build import TEMPLATES, compile_bridge, profile_path, with_sdk_boundary
 from gccp_foundation.storage import Ledger
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
@@ -342,11 +342,18 @@ def render(templates, directory, *, entry, identity, quantity, request, session,
     h = _replace(h, 'current.sibling(current.row(),0)!=target || !targetValues[0].toString().isEmpty()',
                  'current.sibling(current.row(),0)!=target || targetValues!=' + expected)
     a = h.index('    if(op=="bind.inserted"){'); z = h.index('    if(s.row<0 ||', a)
-    h = h[:a] + f'''    if(op=="bind.inserted"){{
+    # For a section step the first field write owns the slot check. Keep both
+    # the row-count guard and the independent post-note zero-quantity read.
+    section = bool(request.get('section_guard'))
+    binding = 'note.set' if section else 'bind.inserted'
+    bound = '''if(nq || s.noteDone || v[1]!="定" || v[3]!=__CANDIDATE_UNIT__ || v[8]!="0" || v[12]!=""){
+            error="section_slot_not_fresh";return false;}''' if section else ''
+    h = h[:a] + f'''    if(op=="{binding}"){{
         if(!s.inserted || bm->rowCount(parent)!={child_count if blank else child_count+1}){{error="inserted_row_count_changed";return false;}}
         auto i=bm->index({inserted},0,parent);auto v=rowValues(bm,i);
         if(v[0]!={cpp(identity['code'])} || v[2]!=quotaName() || v[6]!="0"){{error="new_inserted_slot_not_verified";return false;}}
-        s.row={inserted};out["bound_inserted_row"]=s.row;return true;
+        {bound}
+        s.row={inserted};out["bound_inserted_row"]=s.row;{'' if section else 'return true;'}
     }}
 ''' + h[z:]
     h = h.replace('v[6]=="1"', 'v[6]==' + cpp(display)).replace('targetValues[6]!="1"', 'targetValues[6]!=' + cpp(display))
@@ -382,6 +389,29 @@ def render(templates, directory, *, entry, identity, quantity, request, session,
         worker = _replace(worker, "   after=b.call('inspect',timeout=90);write_new(ROOT/'command-final-capture.json',after)",
                           "   b.call('resources.show',timeout=90)\n"
                           "   after=b.call('inspect',timeout=90);write_new(ROOT/'command-final-capture.json',after)")
+    if guard := request.get('section_guard'):
+        # A prior receipt can supply the anchor for compilation, never the live
+        # authorization. Check the whole budget in the child's own callback.
+        h = '#define GCCP_SECTION_RUN\n' + h
+        h = _replace(h, '"close","bind.inserted","note.set"', '"close","note.set"')
+        worker = _replace(worker, "b.call('bind.inserted',timeout=90);b.call('note.set',intent,timeout=90)",
+                          "label=b.call('note.set',intent,timeout=90)\n"
+                          f"   assert label['bound_inserted_row']==label['target_child_row']=={inserted}\n"
+                          "   assert label['field_write_dispatches']==1 and label['model_set_data_returned'] is True")
+        worker = _replace(worker, "  assert not any(r['values'][12]==TRACE_NOTE",
+                          "  from gccp_foundation.application.native_section_run import verify_live\n"
+                          f"  guard={guard!r}\n"
+                          "  verify_live(manager,ctx,guard,base)\n"
+                          "  assert not any(r['values'][12]==TRACE_NOTE")
+        worker = _replace(worker, "   b.call('select',timeout=90)",
+                          "   verify_live(manager,ctx,guard,candidates)\n   b.call('select',timeout=90)")
+        worker = _replace(worker, "   b.call('quantity.normal.one',intent,timeout=90)\n   after=b.call('inspect',timeout=90);",
+                          "   after=b.call('quantity.normal.one',intent,timeout=90)\n"
+                          "   assert after['business_dispatches']==after['quantity_field_write_dispatches']==1\n   ")
+        worker = _replace(worker, "   b.call('resources.show',timeout=90)",
+                          "   if current!=TARGET_PATH or not any(t['complete'] and t['rows'] and "
+                          "t['headers'][:5]==['编码','类别','名称','规格及型号','单位'] for t in after['tables']):\n"
+                          "    b.call('resources.show',timeout=90)")
     save_timeout = save_timeout_seconds(request.get('save_timeout', DEFAULT_SAVE_TIMEOUT))
     worker = _replace(worker, 'wait_for_saved_workcopy(file_path,prior)',
                       f'wait_for_saved_workcopy(file_path,prior,timeout={save_timeout})')
@@ -402,7 +432,8 @@ def render_transport(templates, directory, command_id, session, profile, title_p
     """Render the same session-pinned file IPC transport for each native operation."""
     cpp = lambda value: json.dumps(value, ensure_ascii=False)
     bridge = (templates/'bridge.cpp.in').read_text(encoding='utf-8')
-    bridge = _replace(bridge, '"__IPC_DIRECTORY__"', cpp((directory/'build').as_posix() + '/'))
+    # The host reads requests in its own process, with a different working directory.
+    bridge = _replace(bridge, '"__IPC_DIRECTORY__"', cpp((directory/'build').resolve().as_posix() + '/'))
     bridge = _replace(bridge, '__COMMAND_ID__', command_id)
     client = (templates/'client.py.in').read_text(encoding='utf-8')
     substitutions = {
@@ -414,11 +445,12 @@ def render_transport(templates, directory, command_id, session, profile, title_p
         client = _replace(client, marker, value)
     ast.parse(client)
     files = {n:(templates/n).read_text(encoding='utf-8')
-             for n in ('build.ps1', 'export_current_index.h', 'current_selection.h')}
+             for n in ('export_current_index.h', 'current_selection.h')}
     return {**files, 'bridge.cpp':bridge, 'cli_bridge.py':client}
 
 
-def resolve_vendor_identity(state, output_root, project_id, library_root, vendor_id, expected_unit, approved):
+def resolve_vendor_identity(state, output_root, project_id, library_root, vendor_id, expected_unit, approved,
+                            candidate_evidence=None):
     from .vendor_catalog import default_library_root, match_live_entry, vendor_entry
 
     root = library_root.resolve() if library_root is not None else None
@@ -429,9 +461,15 @@ def resolve_vendor_identity(state, output_root, project_id, library_root, vendor
         vendor = vendor_entry(root, vendor_id)
         if root is not None:
             vendor['library_root'] = str(root)
-        live = lookup_vendor(state, output_root, project_id, vendor)
-        unit = match_live_entry(vendor, live)['unit']
-        lookup_runtime = live['runtime']
+        if candidate_evidence is not None:
+            from .native_lookup import evidence_candidate
+            from contextlib import closing
+            with closing(Ledger(state)) as store:
+                unit, lookup_runtime = evidence_candidate(store, project_id, candidate_evidence, vendor)
+        else:
+            live = lookup_vendor(state, output_root, project_id, vendor)
+            unit = match_live_entry(vendor, live)['unit']
+            lookup_runtime = live['runtime']
     else:
         vendor = approved.get('vendor_entry', {})
         if root is None and 'source' not in vendor:
@@ -444,7 +482,7 @@ def resolve_vendor_identity(state, output_root, project_id, library_root, vendor
     return vendor, unit, lookup_runtime
 
 
-def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, quantity, command_id, entry_id, output_root, *, candidate_name=None, candidate_specialty=None, candidate_code=None, candidate_unit=None, parent_sections=None, save_timeout=DEFAULT_SAVE_TIMEOUT, save=True, selected_anchor=False, navigate_anchor=False, vendor_id=None, library_root=None, expect_unit=None, item_label=None):
+def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, quantity, command_id, entry_id, output_root, *, candidate_name=None, candidate_specialty=None, candidate_code=None, candidate_unit=None, parent_sections=None, save_timeout=DEFAULT_SAVE_TIMEOUT, save=True, selected_anchor=False, navigate_anchor=False, vendor_id=None, library_root=None, expect_unit=None, item_label=None, candidate_evidence=None, section_step=None):
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', command_id):
         raise Rejected('COMMAND_ID_INVALID', 'Use a bounded ASCII business command identifier')
     if parent_sections is not None:
@@ -468,6 +506,14 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
         raise Rejected('CANDIDATE_IDENTITY_REQUIRED', 'Provide a vendor ID, SQLite entry ID or all four exact candidate fields')
     request = dict(command_id=command_id, project_id=project_id, entry_id=entry_id,
                    parent_id=parent_id, save=save)
+    if section_step is not None:
+        if not (selected_anchor and navigate_anchor and parent_sections and candidate_evidence and not save):
+            raise Rejected('SECTION_PLAN_INVALID', 'Section runs require a verified no-save anchor')
+        request['section_guard'] = section_step['guard']
+    if candidate_evidence is not None:
+        if vendor_id is None or library_root is not None or not re.fullmatch(r'artifact\.[a-f0-9]{32}', candidate_evidence):
+            raise Rejected('CATALOG_ARGUMENTS', 'Use --candidate-evidence with a bundled vendor ID')
+        request['candidate_evidence'] = candidate_evidence
     save_timeout_seconds(save_timeout)
     if save_timeout != DEFAULT_SAVE_TIMEOUT:
         if not save:
@@ -494,7 +540,7 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
     lookup_runtime = None
     if vendor_id is not None:
         vendor, candidate_unit, lookup_runtime = resolve_vendor_identity(
-            state, output_root, project_id, library_root, vendor_id, expect_unit, approved)
+            state, output_root, project_id, library_root, vendor_id, expect_unit, approved, candidate_evidence)
         request['vendor_entry'] = vendor
         if expect_unit is not None:
             request['vendor_expected_unit'] = expect_unit
@@ -524,10 +570,16 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve the prior CLI command before preparing another')
     finally:
         preflight.close()
-    _, inspector = runtime_config(inspector_path)
-    observed = subprocess.run([sys.executable, '-X', 'utf8', str(inspector), '--inspect'],
-        capture_output=True, text=True, encoding='utf-8', check=True, timeout=120)
-    capture = json.loads(observed.stdout); budget = table(capture, '工程量表达式')
+    if section_step is None:
+        headers = None
+        _, inspector = runtime_config(inspector_path)
+        observed = subprocess.run([sys.executable, '-X', 'utf8', str(inspector), '--inspect'],
+            capture_output=True, text=True, encoding='utf-8', check=True, timeout=120)
+        capture = json.loads(observed.stdout)
+    else:
+        capture = section_step['capture']
+        headers = section_step.get('headers')
+    budget = table(capture, '工程量表达式')
     store = Ledger(state)
     try:
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
@@ -600,6 +652,8 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
             parent_path=parent['row_path_session_only'], anchor_values=anchor['values'], child_count=len(children),
             preceding_anchor_values=preceding_anchor_values, navigation_rows=navigation_rows,
             direct_anchor=direct_anchor)
+        if headers:
+            generated['bridge.cpp'] = with_sdk_boundary(generated['bridge.cpp'])
         for name, text in generated.items():
             (directory/name).write_text(text, encoding='utf-8', newline='\n')
         (directory/'request.json').write_text(json.dumps(request,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
@@ -609,7 +663,7 @@ def prepare_entry(catalog_path, state, inspector_path, project_id, parent_id, qu
             ensure_ascii=False,indent=2),encoding='utf-8')
     finally:
         store.close()
-    compile_bridge(directory)
+    compile_bridge(directory,headers=headers)
     worker = directory/'worker.py'
     pins = {str(directory/name):hashlib.sha256((directory/name).read_bytes()).hexdigest() for name in generated}
     binary = directory/'build/gccp_business.dll'

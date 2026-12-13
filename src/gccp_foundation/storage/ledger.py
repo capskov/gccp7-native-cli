@@ -29,11 +29,16 @@ def problem(code, message):
 
 
 class Ledger:
-    def __init__(self, state_root):
+    def __init__(self, state_root, *, read_only=False):
         self.root = Path(state_root).resolve()
+        self.poisoned = False
+        if read_only:
+            uri = (self.root / "ledger.sqlite3").as_uri() + "?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+            self.db.row_factory = sqlite3.Row
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "evidence").mkdir(exist_ok=True)
-        self.poisoned = False
         self.db = sqlite3.connect(self.root / "ledger.sqlite3", timeout=5, isolation_level=None)
         try:
             self._initialize_database()

@@ -7,7 +7,11 @@
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **当前版本** `0.3.6`（Windows x64，限定已验证广联达构建） · [实机验证与发布范围](docs/architecture.md) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **开发主线** `0.5.0.dev1` · **保留本地候选** `0.4.0rc1`（未发布） · **最近发布标签** `v0.3.6`（Windows x64，限定已验证广联达构建） · [实机验证与发布范围](docs/architecture.md) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+
+整份概算先看[开工路线与工具选择](docs/estimating/efficiency.md)。用[完整联查](docs/estimate-check.md)判断取费和价源能否沿用，再把目标汇成[分批计划](docs/template-plan.md)。单项已确定时直接查对应命令。
+
+0.5 开发版可从已有联查结果[预筛主材变体](docs/quota-reuse.md)，按需读取工料机。
 
 | 入口 | 当前范围 |
 | --- | --- |
@@ -16,6 +20,10 @@
 | `gccp quota-candidates` | 从当前北京 2025 库按编号或原厂 ID 读取软件候选 |
 | `gccp quota-run` | 精确套入、填写新增子目工程量并读回。二级分部按路径执行，自动在读回后结束 |
 | `gccp quota-clone` | 复用已套的普通定额，复制一次并逐条向下追加，改零价主材名称、填量并读回 |
+| `gccp quota-resources` / `quota-reuse-plan`（开发版） | [按分部成组读取工料机，核对主材变体，导出已有行的改量计划](docs/quota-reuse.md) |
+| `gccp template-plan`（开发版） | [整份概算离线规划](docs/template-plan.md)，分单位比较修改与重套，按已核回执推进后续任务 |
+| `gccp quota-quantity-batch`（开发版） | [按已审计划预检、批量改量、核验回执和生成回退建议](docs/quantity-workflow.md) |
+| `gccp read-open --session`（开发版） | [复用只读会话，联查各单位预算、费用和待取价材料](docs/read-session.md) |
 | `gccp quota-supplement` | 打开原生补充子目表单，提交零价工作量并回读，或用 `--check-only` 校验后取消 |
 | `gccp quota-short-drive-factor` | 对已选北京 2025 管网 `11-34` 应用短距离标准换算并回读 |
 | `gccp quota-delete` | 精确定位单条定额，临时删除或永久删除，识别原生单行确认框 |
@@ -25,7 +33,7 @@
 
 ## 价格助手
 
-Windows Build 包包含 CLI wheel 和独立报价助手。双击 `price-assistant/GCCP7-Price-Assistant.exe` 可查价，首次打开时选择自己的 SQLite 报价库。安装 CLI 时使用 `python -m pip install "gccp7_native_cli-0.3.6-py3-none-any.whl[assistant]"`，也可用 `gccp-price-assistant` 启动。AI 通过 `gccp price-apply` 调用同一载价模块。见[价格命令说明](docs/agent-commands.md#人材机载价)。
+Windows Build 包包含 CLI wheel 和独立报价助手。双击 `price-assistant/GCCP7-Price-Assistant.exe` 可查价，首次打开时选择自己的 SQLite 报价库。安装时在独立环境使用包内实际 wheel 文件名，附加 `[assistant]` 安装报价助手依赖，也可用 `gccp-price-assistant` 启动。AI 通过 `gccp price-apply` 调用同一载价模块。见[价格命令说明](docs/agent-commands.md#人材机载价)。
 
 ## 安装和绑定
 

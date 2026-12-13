@@ -2,6 +2,8 @@
 // Session-pinned Qt/GLD observation and allowlisted native business operations.
 #define NOMINMAX
 #include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #include <QApplication>
 #include <QWidget>
 #include <QAction>
@@ -41,6 +43,29 @@ static bool prepareStage(const QJsonObject &req,const char *stage,QString &error
     return saved;
 }
 
+// Re-read all six files for each callback. Share only the SHA-256 provider
+// within this check, never a digest, file handle or approval across requests.
+static bool verifyComponents(const QJsonObject &pins){
+    if(pins.size()!=6)return false;
+    BCRYPT_ALG_HANDLE provider=nullptr;
+    if(!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&provider,BCRYPT_SHA256_ALGORITHM,nullptr,0)))return false;
+    struct Close { BCRYPT_ALG_HANDLE h; ~Close(){BCryptCloseAlgorithmProvider(h,0);} } close{provider};
+    for(auto it=pins.begin();it!=pins.end();++it){
+        QFile file(it.key());
+        if(!file.open(QIODevice::ReadOnly))return false;
+        const auto size=file.size();
+        if(size<=0 || size>INT_MAX)return false;
+        auto bytes=file.readAll();
+        unsigned char digest[32];
+        if(file.error()!=QFileDevice::NoError || bytes.size()!=size || file.size()!=size ||
+           !BCRYPT_SUCCESS(BCryptHash(provider,nullptr,0,reinterpret_cast<PUCHAR>(bytes.data()),
+                                      ULONG(bytes.size()),digest,sizeof(digest))) ||
+           QByteArray(reinterpret_cast<const char*>(digest),sizeof(digest)).toHex()!=it.value().toString().toLatin1())
+            return false;
+    }
+    return true;
+}
+
 #include "operations.h"
 static void capture(){
     struct Reset {~Reset(){InterlockedExchange(&busy,0);}} reset;
@@ -55,15 +80,25 @@ static void capture(){
     auto nonce=req["nonce"].toString();auto now=QDateTime::currentMSecsSinceEpoch();
     if(!qApp || QThread::currentThread()!=qApp->thread() || QString(qVersion())!="5.9.9" ||
        req["pid"].toDouble()!=GetCurrentProcessId() || req["created_filetime"].toString()!=birth ||
-       nonce.size()!=32 ||
-       req["expires_ms"].toDouble()<=now || req["expires_ms"].toDouble()>now+(req["operation"].toString()=="inspect"?600000:120000))return;
+       nonce.size()!=32)return;
     for(const auto ch:nonce)if(!QStringLiteral("0123456789abcdef").contains(ch))return;
-    auto pins=req["fingerprints"].toObject();if(pins.size()!=6)return;
-    for(auto it=pins.begin();it!=pins.end();++it){QFile f(it.key());if(!f.open(QIODevice::ReadOnly) ||
-        QCryptographicHash::hash(f.readAll(),QCryptographicHash::Sha256).toHex()!=it.value().toString().toLatin1())return;}
-    bool title=false;for(auto w:QApplication::topLevelWidgets())if(w->windowTitle()==req["window_title"].toString())title=true;
-    if(!title)return;
     out["nonce"]=nonce;out["created_filetime"]=birth;out["started_ms"]=double(now);
+    // A known rejection is distinct from a callback that never arrived. The
+    // client still stops on blocked receipts. Never retry the request here.
+    const auto refuse=[&](const char *reason){
+        out["status"]="blocked";out["error"]=QString::fromLatin1(reason);
+        out["stage"]="before_operation";
+        QSaveFile file(root()+nonce+".json");
+        if(file.open(QIODevice::WriteOnly)){file.write(QJsonDocument(out).toJson());file.commit();}
+    };
+    if(req["expires_ms"].toDouble()<=now || req["expires_ms"].toDouble()>now+(req["operation"].toString()=="inspect"?600000:120000))
+        return refuse("request_time_invalid");
+    if(!verifyComponents(req["fingerprints"].toObject()))return refuse("component_verification_failed");
+    const auto checked=QDateTime::currentMSecsSinceEpoch();
+    out["component_check_ms"]=double(checked-now);
+    if(req["expires_ms"].toDouble()<=checked)return refuse("request_expired_during_check");
+    bool title=false;for(auto w:QApplication::topLevelWidgets())if(w->windowTitle()==req["window_title"].toString())title=true;
+    if(!title)return refuse("project_title_changed");
     QString error;
     if(req["command_id"].toString()!="__COMMAND_ID__")error="command_id_not_allowlisted";
     const QString op=req["operation"].toString();
@@ -79,7 +114,35 @@ static void capture(){
     }
     if(error.isEmpty() && (op!="prepare" || prepareStage(req,"01-entered",error)))
         nativeOperation(req,out,error);
-    if(error.isEmpty() && op=="inspect"){
+    bool captureTables = req["operation"].toString()=="inspect";
+#ifdef GCCP_SECTION_RUN
+    if(error.isEmpty() && op=="quantity.normal.one" && out["quantity_field_write_dispatches"].toInt()==1)
+        captureTables=true;
+#endif
+#ifdef GCCP_CHECK_SAVE
+    if(error.isEmpty() && op=="save.check" && out["enabled_save_action_count"].toInt()==1)
+        captureTables=true;
+#endif
+#ifdef GCCP_COMPARE_UNITS
+    if(error.isEmpty() && op=="read.navigate" &&
+            (out["unit_budget_snapshot"].toBool() || out["estimate_snapshot"].toBool()))
+        captureTables=true;
+#endif
+#ifdef GCCP_RESOURCE_SCAN
+    if(error.isEmpty() && op=="material.focus" && out["application_selection_changed"].toBool())
+        captureTables=true;
+#endif
+#ifdef GCCP_QUANTITY_BATCH
+    if(error.isEmpty() && (op=="quantity.check-batch" ||
+                           (op=="material.edit" && out["setter_accepted"].toBool()))){
+        captureTables=true;
+        out["quantity_snapshot"]=op;
+    }
+#endif
+#ifdef GCCP_RESOURCE_SCAN
+    auto readView = [&](QJsonObject &out, bool captureTables) {
+#endif
+    if(error.isEmpty() && captureTables){
         QJsonArray actions;
         if(auto menu=qobject_cast<QMenu*>(QApplication::activePopupWidget())){
             for(auto action:menu->actions()){
@@ -100,7 +163,7 @@ static void capture(){
     typedef QAbstractItemModel* (__fastcall *ModelGetter)(const void*);
     auto getter=reinterpret_cast<ModelGetter>(mg);
     if(!mg || !cg)error="pinned_getter_export_missing";
-    if(error.isEmpty() && req["operation"].toString()=="inspect")for(auto w:QApplication::allWidgets()){
+    if(error.isEmpty() && captureTables)for(auto w:QApplication::allWidgets()){
         if(!w->isVisible())continue;
         auto v=w->qt_metacast("GlodonAbstractItemView");if(!v)continue;
         QPointer<QAbstractItemModel> m=getter(v);if(!m || seen.contains(m))continue;
@@ -136,9 +199,37 @@ static void capture(){
             {"current",current}});
     }
     out["tables"]=tables;out["status"]=error.isEmpty()?"observed":"blocked";out["error"]=error;
+#ifdef GCCP_RESOURCE_SCAN
+    };
+    if(op=="resource.observe" && error.isEmpty()){
+        QJsonArray snapshots;
+        const auto targets=req["expected_target"].toObject()["targets"].toArray();
+        for(const auto &target:targets){
+            if(QDateTime::currentMSecsSinceEpoch()-now>1500){error="resource_group_time_limit";break;}
+            auto select=req;
+            select["operation"]="material.focus";
+            select["expected_target"]=target;
+            auto item=out;
+            if(!nativeOperation(select,item,error) || !item["application_selection_changed"].toBool()){
+                if(error.isEmpty())error="resource_focus_failed";
+                break;
+            }
+            readView(item,true);
+            if(!error.isEmpty())break;
+            for(const auto &model:item["tables"].toArray()){
+                if(!model.toObject()["complete"].toBool()){error="resource_group_incomplete";break;}
+            }
+            if(!error.isEmpty())break;
+            snapshots.append(item);
+        }
+        out["snapshots"]=snapshots;
+        out["application_selection_changed"]=!snapshots.isEmpty();
+        out["status"]=error.isEmpty()?"observed":"blocked";
+        out["error"]=error;
+    }else readView(out,captureTables);
+#endif
     out["elapsed_ms"]=double(QDateTime::currentMSecsSinceEpoch()-now);
     QSaveFile result(root()+nonce+".json");if(result.open(QIODevice::WriteOnly)){result.write(QJsonDocument(out).toJson());result.commit();}
-    InterlockedExchange(&busy,0);
 }
 extern "C" __declspec(dllexport) DWORD WINAPI GccpPoc01Execute(LPVOID parameter){
     if(parameter || InterlockedCompareExchange(&busy,1,0)!=0)return 2;

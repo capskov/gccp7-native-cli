@@ -1,0 +1,91 @@
+{
+  "baseline": "dbd7dca4c7bd25fdbfccc11f5569f54b638b8d01",
+  "version": "0.3.6+audit.20261213.2",
+  "wheel_sha256": "35cd68f80f06b59aa0d16c29ad6d62b0fcdbd7fa6d7d16353b03185a3cab575a",
+  "comparisons": [
+    {
+      "sample": "batch02",
+      "rows": 3,
+      "baseline_ms": [
+        6203,
+        5880,
+        5969
+      ],
+      "baseline_total_ms": 18052,
+      "batch_ms": 9703,
+      "reduction_percent": 46.25,
+      "same_before_and_after_per_step": 3,
+      "bridge_preparation_ms": 2793,
+      "preflight_ms": 1802,
+      "row_ms": [
+        1533,
+        1531,
+        1529
+      ]
+    },
+    {
+      "sample": "undo02",
+      "rows": 3,
+      "baseline_ms": [
+        6032,
+        5947,
+        6013
+      ],
+      "baseline_total_ms": 17992,
+      "batch_ms": 9672,
+      "reduction_percent": 46.24,
+      "same_before_and_after_per_step": 3,
+      "bridge_preparation_ms": 2757,
+      "preflight_ms": 1794,
+      "row_ms": [
+        1550,
+        1529,
+        1535
+      ]
+    },
+    {
+      "sample": "wheel8",
+      "rows": 8,
+      "baseline_ms": [
+        6529,
+        6532,
+        6369,
+        6235,
+        6484,
+        6537,
+        6295,
+        6363
+      ],
+      "baseline_total_ms": 51344,
+      "batch_ms": 18297,
+      "reduction_percent": 64.36,
+      "same_before_and_after_per_step": 8,
+      "bridge_preparation_ms": 2851,
+      "preflight_ms": 1834,
+      "row_ms": [
+        1561,
+        1708,
+        1615,
+        1580,
+        1797,
+        1585,
+        1580,
+        1622
+      ]
+    }
+  ],
+  "independent_snapshot_ms": 1416,
+  "duplicate_ms": 481,
+  "duplicate_new_dispatches": 0,
+  "restore_eight_ms": [
+    17716,
+    18370
+  ],
+  "budget_sha256": {
+    "before": "ca9b318ad4d2e3865847d4a342b0ffc6f7622a3f937d7da284881bfa68b34fd4",
+    "reference": "6a6e7d9000f7d170bc81676a4d7c4cab187c22e151d2f42e96128e033a7458a4",
+    "ref8": "fbb03a5e3964463e48e269e941d86e5ec30acd5095f3d92c9ff4911c20aa905d",
+    "observe-wheel8": "fbb03a5e3964463e48e269e941d86e5ec30acd5095f3d92c9ff4911c20aa905d",
+    "final-wheel8": "ca9b318ad4d2e3865847d4a342b0ffc6f7622a3f937d7da284881bfa68b34fd4"
+  }
+}

@@ -15,12 +15,18 @@ from .ports import SessionContext
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 
-def render_lookup(directory, command, ctx, profile, title, code):
+def render_lookup(directory, command, ctx, profile, title, code, *, codes=None):
     files = render_transport(TEMPLATES, directory, command, ctx, profile, title)
     files['bridge.cpp'] = _replace(files['bridge.cpp'], 'req["operation"].toString()=="inspect"',
                                   'QStringList{"inspect","probe"}.contains(req["operation"].toString())')
     source = (TEMPLATES/'lookup.h.in').read_text(encoding='utf-8')
     files['operations.h'] = source.replace('__LOOKUP_CODE__', json.dumps(code, ensure_ascii=False))
+    if codes:
+        payload = json.dumps(codes, ensure_ascii=False).encode('utf-8').hex()
+        files['operations.h'] = (
+            '#define GCCP_LOOKUP_BATCH\nstatic QJsonArray reviewedCodes(){return '
+            f'QJsonDocument::fromJson(QByteArray::fromHex("{payload}")).array();}}\n'
+            + files['operations.h'])
     return files
 
 
@@ -33,8 +39,8 @@ def lookup_vendor(state, runtime_root, project_id, vendor):
     return lookup(state, runtime_root, project_id, vendor['code'], search=vendor['name'])
 
 
-def wait_for_query(bridge, predicate, code, message):
-    for _ in range(12):
+def wait_for_query(bridge, predicate, code, message, *, attempts=12):
+    for _ in range(attempts):
         capture = bridge.call('probe', timeout=15)
         if predicate(capture):
             return capture
@@ -42,8 +48,125 @@ def wait_for_query(bridge, predicate, code, message):
     raise Rejected(code, message)
 
 
-def lookup(state, runtime_root, project_id, code, *, search=None, query_action=None):
-    if not query_action and (not code or len(code) > 80 or code != code.strip() or any(ord(c) < 32 for c in code)):
+def frame_candidates(frame, term, ctx):
+    if (frame.get('pid') != ctx.pid or frame.get('created_filetime') != ctx.created_filetime
+            or frame.get('callback_on_app_thread') is not True or frame.get('status') != 'observed'
+            or frame.get('business_dispatches') != 0 or frame.get('query_windows') != 1
+            or frame.get('query_search_ready') is not True or frame.get('query_close_ready') is not True
+            or frame.get('query_text') != term or frame.get('active_menu_actions')):
+        raise Rejected('QUOTA_QUERY_CONTEXT_CHANGED', 'The active search editor, library or session changed')
+    models = [t for t in frame['tables'] if t['headers'] == ['编码','名称','单位','单价','专业']]
+    if len(models) > 1:
+        raise Rejected('QUOTA_QUERY_NOT_UNIQUE', 'Multiple candidate tables')
+    if not models or not models[0]['complete']:
+        return []
+    rows = models[0]['rows']
+    if any(len(row['values']) != 5 for row in rows):
+        raise Rejected('CANDIDATE_TABLE_INVALID', 'Incomplete candidate row')
+    return [dict(code=c, name=n, unit=u, specialty=s) for c,n,u,_,s in (r['values'] for r in rows)]
+
+
+def covers_index(candidates, expected):
+    return all(sorted([c['name'], c['specialty']] for c in candidates if c['code'] == code) == identities
+               for code, identities in expected.items())
+
+
+def verified_match(vendor, data, ctx):
+    from .vendor_catalog import match_live_entry
+    terms = [term for term, group in data['groups'].items() if vendor['code'] in group]
+    if len(terms) != 1 or not vendor['code'].startswith(terms[0]):
+        raise Rejected('CANDIDATE_EVIDENCE_MISMATCH', 'Require one matching search group')
+    term = terms[0]
+    frame = data['frames'][term]
+    candidates = frame_candidates(frame, term, ctx)
+    if not covers_index(candidates, data['groups'][term]):
+        raise Rejected('CANDIDATE_EVIDENCE_MISMATCH', 'Candidate coverage changed')
+    return match_live_entry(vendor, dict(library=frame['candidate_library'], candidates=candidates))
+
+
+def query_batch(bridge, groups, ctx):
+    """One window, one search per group. Poll reads only, reserving space to close."""
+    frames = {}
+    bridge.call('open', timeout=30)
+    try:
+        wait_for_query(bridge, lambda s: s['query_windows'] == 1 and s['query_search_ready'] and s['query_close_ready'],
+                       'QUOTA_QUERY_NOT_READY', 'The verified query controls did not become ready')
+        for term, expected in groups.items():
+            if len(bridge.records) >= 43:
+                raise Rejected('QUERY_READ_LIMIT', 'Too few requests left to verify another code')
+            receipt = bridge.call('search', expected_target=dict(code=term), timeout=30)
+            if receipt.get('query_text') != term or receipt.get('business_dispatches') != 0:
+                raise Rejected('QUOTA_QUERY_CONTEXT_CHANGED', 'Search editor did not accept the exact code')
+            # The edit control updates before GCCP's asynchronous query model.
+            time.sleep(.4)
+            for _ in range(8):
+                if len(bridge.records) >= 45:
+                    break
+                frame = bridge.call('inspect', timeout=15)
+                if covers_index(frame_candidates(frame, term, ctx), expected):
+                    frames[term] = frame
+                    break
+                time.sleep(.15)
+            if term not in frames:
+                raise Rejected('CANDIDATE_NOT_OBSERVED', f'No complete index match for {list(expected)}')
+    finally:
+        # A pending request must never be overwritten by a cleanup request.
+        # The bridge also verifies the original window and unique close action.
+        bridge.call('close', timeout=30)
+        after = wait_for_query(bridge, lambda s: s['query_windows'] == 0,
+                               'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close',
+                               attempts=min(12, 48-len(bridge.records)))
+    return frames, after
+
+
+def evidence_candidate(store, project_id, evidence_id, vendor):
+    """Recover the catalog unit only. This evidence never replaces the worker's live selection."""
+    row = store.db.execute('SELECT metadata FROM projects WHERE project_id=?', (project_id,)).fetchone()
+    if not row:
+        raise Rejected('PROJECT_NOT_BOUND', 'Bind the current project first')
+    ctx = SessionContext(**json.loads(row['metadata'])['session'])
+    artifact = store.read_evidence(evidence_id, project_id)
+    data = artifact['data']
+    if (artifact['kind'] != 'quota_candidate_batch' or artifact['session_id'] != ctx.session_id
+            or data['session'] != asdict(ctx) or data['vendors'].count(vendor) != 1):
+        raise Rejected('CANDIDATE_EVIDENCE_MISMATCH', 'Require this vendor entry, index and current session')
+    return verified_match(vendor, data, ctx)['unit'], data['runtime']
+
+
+def budget_matches(budget, matches):
+    """Locate existing variants for review. A budget row cannot identify a trade."""
+    from .native_quantity_plan import section_path
+    from .native_runtime import quota_name_and_scope
+    from .native_worker_support import rows
+    data = rows(budget)
+    existing = {}
+    materials = {}
+    for path, row in data.items():
+        if row['values'][1] == '主':
+            materials.setdefault(path.rsplit('/',1)[0], []).append(row['values'])
+    for path, row in data.items():
+        v = row['values']
+        if v[1] not in ('定','换','借'):
+            continue
+        name, _ = quota_name_and_scope(v[2], v[12])
+        key = v[0], name, v[3]
+        existing.setdefault(key, []).append(dict(
+            path=path, section=section_path(data, path), kind=v[1], name=v[2],
+            expression=v[4], quantity=v[6], total=v[8], note=v[12],
+            materials=materials.get(path, [])))
+    return [existing.get((m['code'],m['name'],m['unit']), []) for m in matches]
+
+
+def lookup(state, runtime_root, project_id, code, *, search=None, query_action=None, vendor_ids=None):
+    codes = None
+    if vendor_ids is not None:
+        from .vendor_catalog import candidate_groups
+        vendors, groups = candidate_groups(vendor_ids)
+        codes = list(groups)
+        if code or search or query_action:
+            raise Rejected('VENDOR_LIST_INVALID', 'Choose one lookup mode')
+    if not query_action and any(not c or len(c) > 80 or c != c.strip() or any(ord(x) < 32 for x in c)
+                                for c in codes or [code]):
         raise Rejected('INVALID_QUOTA_CODE', 'Provide one exact quota code')
     with closing(Ledger(state)) as store:
         initialize_commands(store)
@@ -65,7 +188,8 @@ def lookup(state, runtime_root, project_id, code, *, search=None, query_action=N
             directory = Path(runtime_root).resolve()/'lookups'/command
             directory.mkdir(parents=True, exist_ok=False)
             for name, content in render_lookup(directory, command, asdict(ctx), profile,
-                                               project_window_prefix(meta['workcopy_path']), search or code or '').items():
+                                               project_window_prefix(meta['workcopy_path']), search or code or '',
+                                               codes=codes).items():
                 (directory/name).write_text(content, encoding='utf-8', newline=chr(10))
             compile_bridge(directory)
             bridge = load_bridge(directory)
@@ -87,6 +211,24 @@ def lookup(state, runtime_root, project_id, code, *, search=None, query_action=N
                 return dict(status='native_quota_query_closed_verified', business_dispatches=0)
             if before['query_windows']:
                 raise Rejected('QUOTA_QUERY_ALREADY_OPEN', 'Use quota-candidates --close-query to clear the existing query window')
+            if codes:
+                original = table(before, '工程量表达式')
+                frames, after = query_batch(bridge, groups, ctx)
+                manager.validate_session(ctx)
+                final = table(after, '工程量表达式')
+                if any(original[k] != final[k] for k in ('headers','rows','model_id_session_only','widget_id_session_only')):
+                    raise Rejected('QUOTA_QUERY_BUDGET_CHANGED', 'Budget changed during lookup')
+                result = dict(runtime=str(directory), session=asdict(ctx), vendors=vendors, frames=frames, groups=groups,
+                              before=before, after=after, ipc_records=bridge.records)
+                matches = [verified_match(v, result, ctx) for v in vendors]
+                existing = budget_matches(final, matches)
+                evidence = store.put_evidence(project_id, ctx.session_id, 'quota_candidate_batch', result)
+                return dict(project_id=project_id, candidate_evidence=evidence, search_count=len(codes),
+                            searches={term: list(group) for term, group in groups.items()},
+                            entries=[dict(vendor_entry=v, matched_candidate=m, review_existing_rows=found)
+                                     for v,m,found in zip(vendors, matches, existing, strict=True)],
+                            runtime=str(directory), ipc_records=bridge.records, budget_unchanged=True,
+                            business_dispatches=0, save_dispatches=0, insert_dispatches=0)
             bridge.call('open', timeout=30)
             try:
                 wait_for_query(bridge, lambda s: s['query_search_ready'] and s['query_close_ready'],

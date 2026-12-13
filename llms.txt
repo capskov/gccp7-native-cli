@@ -6,6 +6,7 @@
 
 “用 CLI 操作广联达概算”“原生桥”“中间桥”均从下列技能进入。常规写入走本机 `gccp`，读回后由操作者或广联达安排保存。
 
+- [Route selection](docs/estimating/efficiency.md) · [Full estimate review](docs/estimate-check.md) · [Batch planning and receipt checks](docs/template-plan.md)
 - [README](README.md): Setup, toolchain, scope and usage examples.
 - [Agent command map](docs/agent-commands.md): Inputs, effects, JSON results and how to proceed.
 - [Agent Skill](.agents/skills/gccp7-native-cli/SKILL.md): Reusable GCCP7 operation instructions for AI agents.

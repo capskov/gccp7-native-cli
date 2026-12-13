@@ -5,8 +5,8 @@ from gccp_foundation.application.native_cli import Rejected
 from gccp_foundation.application.native_readonly import BUDGET_HEADERS, navigate_unit_budget
 
 PATH = ['工程', '单项工程', '管网']
-TREE = dict(selected_path=PATH, application_selection_changed=True)
-TAB = dict(selected_tab='预算书', application_selection_changed=True)
+TREE = dict(selected_path=PATH, application_selection_changed=True, business_dispatches=0, callback_on_app_thread=True)
+TAB = dict(selected_tab='预算书', application_selection_changed=True, business_dispatches=0, callback_on_app_thread=True)
 
 
 def captured(*, table=False, tabs=1, current=True, duplicate=False):

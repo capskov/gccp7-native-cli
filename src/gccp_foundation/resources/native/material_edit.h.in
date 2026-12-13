@@ -105,6 +105,70 @@ static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &targe
 static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &error) {
     const auto op = req["operation"].toString();
     if (op == "inspect") return true;
+#ifdef GCCP_RESOURCE_SCAN
+    const auto selection = req["expected_target"].toObject();
+    if (op == "resource.observe") {
+        const auto targets = selection["targets"].toArray();
+        if (selection.size() != 1 || targets.isEmpty() || targets.size() > 5) {
+            error="resource_group_invalid"; return false;
+        }
+        for (const auto &entry : targets) {
+            const auto target = entry.toObject();
+            if (target.size() != 3 || target["path"].toString().isEmpty() ||
+                    target["quota"].toArray().size() != 13 || target["focus_column"].toInt(-1) != 0) {
+                error="resource_target_invalid"; return false;
+            }
+        }
+        return true;
+    }
+    if (op != "material.focus" || selection.size()!=3 || !selection.contains("path") ||
+            !selection.contains("quota") || !selection.contains("focus_column")) {
+        error="resource_navigation_only"; return false;
+    }
+#endif
+#ifdef GCCP_QUANTITY_BATCH
+    static const QJsonArray plan = reviewedQuantities();
+    static int next = 0;
+    static bool checked = false;
+    if (plan.isEmpty() || plan.size() > 20) { error = "quantity_plan_invalid"; return false; }
+    if (op == "quantity.check-batch") {
+        if (next != 0 || checked) { error = "quantity_batch_already_started"; return false; }
+        for (int i = 0; i < plan.size(); ++i) {
+            auto check = req;
+            check["operation"] = "material.check";
+            check["expected_target"] = plan.at(i).toObject()["target"];
+            QJsonObject result;
+            if (!nativeOperation(check, result, error) || !result["editable"].toBool()) {
+                error = QString("quantity_item_%1_").arg(i + 1) + error;
+                return false;
+            }
+        }
+        checked = true;
+        out["checked_count"] = plan.size();
+        return true;
+    }
+    if (op != "material.check" && op != "material.edit") { error = "quantity_only"; return false; }
+    const auto requested = req["expected_target"].toObject();
+    if (requested["column"].toInt() != 4 || requested.contains("project_name") ||
+            requested.contains("quota_path") || requested.contains("concrete_grade")) {
+        error = "quantity_only"; return false;
+    }
+    if (op == "material.edit") {
+        if (!checked || next >= plan.size()) { error = "quantity_step_unavailable"; return false; }
+        const auto step = plan.at(next).toObject();
+        auto approved = step["target"].toObject();
+        // Parent amounts may have been recomputed by an earlier verified row.
+        auto parent = approved["quota"].toArray();
+        auto liveParent = requested["quota"].toArray();
+        if (parent.size() != 13 || liveParent.size() != 13) { error = "quantity_parent_changed"; return false; }
+        for (int i = 7; i <= 9; ++i) parent.replace(i, liveParent.at(i));
+        approved["quota"] = parent;
+        if (approved != requested || step["intent"].toString().isEmpty() ||
+                step["intent"] != req["outer_intent_id"]) {
+            error = "quantity_step_not_reviewed"; return false;
+        }
+    }
+#endif
     const bool cancelQuantity = op == "material.cancel-quantity";
     const bool confirmPrice = op == "material.confirm-unit-price";
     if (op != "material.check" && op != "material.edit" && op != "material.focus"
@@ -139,6 +203,11 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         }
     }
     if (count != 1) { error = "budget_not_unique"; return false; }
+#ifdef GCCP_QUANTITY_BATCH
+    if (QString::number(quintptr(model)) != plan.at(0).toObject()["model"].toString()) {
+        error = "quantity_budget_changed"; return false;
+    }
+#endif
     const int col = target["column"].toInt(-1);
     const bool resourceEdit = col == 6 || ((col == 2 || col == 3) && target.contains("quota_path"));
     if (resourceEdit) {
@@ -157,6 +226,13 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         row = model->index(index, 0, row);
     }
     if (op == "material.focus") {
+#ifdef GCCP_RESOURCE_SCAN
+        const int destination = selection["focus_column"].toInt(-1);
+        if (destination < 0 || destination >= model->columnCount()) {
+            error="resource_focus_column_invalid"; return false;
+        }
+        row = row.sibling(row.row(), destination);
+#endif
         const auto meta = budgetWidget->metaObject();
         const int nav = meta->indexOfMethod("setCurrentIndex(QModelIndex)");
         if (!row.isValid() || currentIndexEvidence(model, row)["values"] != target["quota"] ||
@@ -290,9 +366,14 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     out["editable"] = bool(cell.flags() & Qt::ItemIsEditable);
     if (!out["editable"].toBool()) { error = "material_field_not_editable"; return false; }
     if (op == "material.check") return true;
+#ifdef GCCP_QUANTITY_BATCH
+    if (!prepareStage(req, "01-before-material-edit", error)) return false;
+    ++next;  // Consume this one intent before the setter, even if its result is unknown.
+#else
     static bool dispatched = false;
     if (dispatched || !prepareStage(req, "01-before-material-edit", error)) return false;
     dispatched = true;
+#endif
     out["business_dispatches"] = 1;
     if(col==7 && expectedKind=="补"){
         QTimer::singleShot(0,budgetWidget,[req](){

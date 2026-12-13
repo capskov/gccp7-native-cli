@@ -1,0 +1,81 @@
+{
+  "version": "0.3.6+audit.20261213.5",
+  "wheel_sha256": "fd9a078ab963b42d6c6eaf4c6fe2014c41f00a48fbbaada6672604421fa1994f",
+  "base": "07d55c5",
+  "quantities": {
+    "sections": 6,
+    "cells_each_direction": 35,
+    "matching_steps": 12,
+    "historical_matching_steps": 16,
+    "plan_ms": 314,
+    "preview_ms": 4067,
+    "batch_ms": 11272,
+    "restore_ms": 11216,
+    "budget_delta": "13019.83",
+    "restored_budget": "ca9b318ad4d2e3865847d4a342b0ffc6f7622a3f937d7da284881bfa68b34fd4",
+    "fixture_recovered_rows": 1,
+    "fixture_verified_batch_size": 6,
+    "fixture_additional_dispatches": 0
+  },
+  "five_quotas": {
+    "rows": 72,
+    "previous_single_ms": 27204,
+    "shared_ms": 10921,
+    "double_read_ms": 14595,
+    "grouped_ms": 7362,
+    "reduction_pct": 72.94
+  },
+  "ordinary_quotas": {
+    "quotas": 63,
+    "excluded_supplements": 4,
+    "rows": 932,
+    "distinct_identities": 168,
+    "category_counts": {
+      "主": 78,
+      "人": 86,
+      "机": 272,
+      "材": 446,
+      "商砼": 23,
+      "商浆": 27
+    },
+    "price_conflicts": 0,
+    "review_flags": 0,
+    "double_read_ms": 133907,
+    "interleaved_ms": 89065,
+    "grouped_four_ms": 43804,
+    "grouped_one_ms": 27970,
+    "reduction_interleaved_pct": 68.6,
+    "reduction_grouped_pct": 36.15,
+    "group_elapsed_ms": [
+      952,
+      1163,
+      1127,
+      1183,
+      1173,
+      1166,
+      1253,
+      1193,
+      1185,
+      1144,
+      1073,
+      1071,
+      713
+    ],
+    "original_calls": 75,
+    "final_calls": 16,
+    "business_dispatches": 0
+  },
+  "restore": {
+    "budget_rows": 152,
+    "initial_resource_rows": 3,
+    "same_budget_selection": true,
+    "crc_ok": true,
+    "project_amount_unchanged": true,
+    "test_copy_at_resume": "5ea173f5b91974efd8ec86f288639c5d8d94a3c19fea34daab624821f5fd7178",
+    "explicit_save": "b78e1648fd4c179a8b74f3634fcacbf0be487035b9723d588aba531f74ccc230",
+    "last_checked_archive": "b78e1648fd4c179a8b74f3634fcacbf0be487035b9723d588aba531f74ccc230",
+    "explicit_saves": 1,
+    "verified_receipts": 15,
+    "armed_unknown": 0
+  }
+}

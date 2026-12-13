@@ -307,7 +307,13 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
     const int candidateRows=cm->rowCount();
     if(candidateRows>MAX_OBSERVED_ROWS){error="candidate_row_bound_rejected";return false;}
     QModelIndex quota;int found=0;
-    for(int r=0;r<candidateRows;++r){auto i=cm->index(r,0);auto v=rowValues(cm,i);if(v[0]==__CANDIDATE_CODE__ && v[1]==quotaName() && v[2]==__CANDIDATE_UNIT__ && v[4]==__CANDIDATE_SPECIALTY__){quota=i;++found;}}
+    for(int r=0;r<candidateRows;++r){
+        auto i=cm->index(r,0);auto v=rowValues(cm,i);
+        if(v[0]==__CANDIDATE_CODE__ && v[1]==quotaName() && v[4]==__CANDIDATE_SPECIALTY__){
+            if(v[2]!=__CANDIDATE_UNIT__){error="candidate_unit_changed";return false;}
+            quota=i;++found;
+        }
+    }
     if(cm->rowCount()!=candidateRows){error="candidate_model_changed";return false;}
     if(found!=1){error="full_candidate_not_unique";return false;}auto cv=candidate->qt_metacast("GlodonAbstractItemView");auto selection=sg(cv);
     if(!selection || selection->model()!=cm || selection->thread()!=qApp->thread()){error="selection_not_verified";return false;}

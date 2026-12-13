@@ -138,6 +138,46 @@ class ScopedRuntimeTests(unittest.TestCase):
         ]
         self.assertEqual(bounded_anchor_route(rows, dict(rows[0], verified=True), rows[-1]), rows)
 
+    def test_section_guard_is_live_before_selection_and_final_read_is_independent(self):
+        identity, quantity = reviewed_family(self.entry(), '50')
+        request = dict(command_id='batch.i01', project_id='project.synthetic', parent_id='section.synthetic',
+                       parent_sections=['甲'], _state='C:/synthetic/state', save=False, quantity=quantity,
+                       selected_anchor=True, navigate_anchor=True, item_label='测试',section_guard={'parent':'batch'})
+        with tempfile.TemporaryDirectory() as root:
+            output = render(TEMPLATES,Path(root),entry=self.entry(),identity=identity,quantity=quantity,
+                request=request,session=dict(pid=99,created_filetime='123',hwnd=987),
+                profile=Path('C:/synthetic/profile.json'),title_prefix='example',owner=None,
+                budget_count=4,parent_name='甲',parent_path='/0/1',child_count=1,direct_anchor=True,
+                anchor_values=['3-196','定','existing','个','1','0','1','0','0','','0','',''])
+        worker = output['worker.py']
+        compile(worker,'worker.py','exec')
+        self.assertIn('#define GCCP_SECTION_RUN',output['operations.h'])
+        points = ['verify_live(manager,ctx,guard,base)',"b.call('prepare'",'verify_live(manager,ctx,guard,candidates)',
+                  "b.call('select'", "after=b.call('quantity.normal.one'", "after=b.call('inspect'"]
+        positions = [worker.index(p) for p in points]
+        self.assertEqual(positions,sorted(positions))
+        self.assertIn("after['quantity_field_write_dispatches']==1",worker)
+
+    def test_batch_note_checks_the_new_slot_in_the_same_call(self):
+        identity,quantity=reviewed_family(self.entry(),'50')
+        request=dict(command_id='batch.i02', project_id='project.synthetic',parent_id='section.synthetic',
+                     parent_sections=['甲'],_state='C:/synthetic/state',save=False,quantity=quantity,
+                     selected_anchor=True,navigate_anchor=True,item_label='二',section_guard={'parent':'batch'})
+        with tempfile.TemporaryDirectory() as root:
+            output=render(TEMPLATES,Path(root),entry=self.entry(),identity=identity,quantity=quantity,
+                          request=request,session=dict(pid=99,created_filetime='123',hwnd=987),
+                          profile=Path('C:/synthetic/profile.json'),title_prefix='example',owner=None,
+                          budget_count=6,parent_name='甲',parent_path='/0/1',child_count=2,
+                          anchor_values=['3-196','定','existing','个','1','0','1','0','0','','0','',''])
+        worker=output['worker.py']
+        header=output['operations.h']
+        self.assertNotIn('bind.inserted',header+worker)
+        self.assertIn("label['bound_inserted_row']==label['target_child_row']==2",worker)
+        self.assertLess(header.index('inserted_row_count_changed'),header.index('section_slot_not_fresh'))
+        self.assertLess(header.index('section_slot_not_fresh'),header.index('fixed_model_field_precondition'))
+        self.assertLess(worker.index("label=b.call('note.set'"),worker.index("zero=b.call('inspect'"))
+        self.assertIn('"note.set"',output['bridge.cpp'])
+
     def test_nested_runtime_pins_ancestors_and_exact_child_slot(self):
         identity, quantity = reviewed_family(self.entry(), '50')
         request = dict(command_id='test.nested', project_id='project.synthetic',
