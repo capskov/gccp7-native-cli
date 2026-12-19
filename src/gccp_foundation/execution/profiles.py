@@ -31,7 +31,7 @@ class RuntimeProfile:
         required = {"profile_id", "launcher", "process_executable", "library", "edition", "trade", "fingerprints"}
         if set(data) != required or not data["fingerprints"]:
             raise ValueError("Incomplete or unknown profile fields")
-        if data["profile_id"] == "gccp7-bj2025-local-session" and os.environ.get("GCCP7_INSTALL_ROOT"):
+        if data["profile_id"] in ("gccp7-bj2025-local-session","gccp7-bj2021-budget") and os.environ.get("GCCP7_INSTALL_ROOT"):
             original = Path(r"C:\Program Files\Glodon\GCCP\7.0-X64")
             root = Path(os.environ["GCCP7_INSTALL_ROOT"])
             if not root.is_absolute():

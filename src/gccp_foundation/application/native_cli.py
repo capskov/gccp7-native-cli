@@ -825,7 +825,7 @@ def price_package_paths(args, *, copy_to=None):
 
 
 def build_parser(prog=None):
-    parser = JsonArgumentParser(prog=prog, description='GCCP7 Native CLI for Beijing 2025 estimate quota operations')
+    parser = JsonArgumentParser(prog=prog, description='GCCP7 Native CLI for BJ2025 estimates and gated BJ2021 budgets')
     parser.add_argument('--version', action='version', version=f'gccp7-native-cli {__version__}')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor', help='Check the local version and toolchain without loading GCCP')
@@ -833,6 +833,8 @@ def build_parser(prog=None):
     for flag in ('state', 'runtime-root', 'workcopy'):
         binding.add_argument('--' + flag, required=True, type=Path)
     binding.add_argument('--expected-sha256', required=True)
+    binding.add_argument('--check-only', action='store_true', help='Check archive, host and window only; no binding or writes')
+    binding.add_argument('--budget-unit', help='GBQ7 only: exact current BJ2021 budget unit name')
     binding.add_argument('--refresh-from-inspector', type=Path,
                          help='Refresh the same open project after a disk replacement with unchanged verified budget')
     binding.add_argument('--reviewed-budget-sha256',
@@ -909,7 +911,7 @@ def build_parser(prog=None):
     report.add_argument('--reviewed-plan', type=Path)
     report.add_argument('--plan-snapshot', type=Path, help='Exact native-inspect snapshot used to create the plan')
     report.add_argument('--price-period', metavar='YYYY-MM', help='Optional reviewed reference month for source screening')
-    readonly = sub.add_parser('read-open', help='Observe a verified open GPB6/GPB7; never enables writes')
+    readonly = sub.add_parser('read-open', help='Observe a verified open GPB6/GPB7 or BJ2021 GBQ7; never enables writes')
     readonly.add_argument('--workcopy', required=True, type=Path)
     readonly.add_argument('--expected-sha256', required=True)
     readonly.add_argument('--runtime-root', required=True, type=Path)
@@ -1295,9 +1297,16 @@ def main(argv=None):
             from .native_bootstrap import doctor
             data = doctor()
             data.update(cli_version=__version__, cli_module=__file__)
+        elif args.command == 'bind' and args.check_only:
+            from .native_readonly import check_binding
+            if any((args.refresh_from_inspector,args.accept_price_updates,args.reviewed_budget_sha256,
+                    args.price_summary,args.budget_unit)):
+                raise Rejected('BIND_INPUT_INVALID','Use --check-only without live binding options')
+            data = check_binding(args.workcopy,args.expected_sha256)
         elif args.command == 'bind':
             from .native_bootstrap import bind_open
             data = bind_open(args.state, args.runtime_root, args.workcopy, args.expected_sha256,
+                             **({'budget_unit':args.budget_unit} if args.budget_unit is not None else {}),
                              refresh_from_inspector=args.refresh_from_inspector,
                              accept_price_updates=args.accept_price_updates, price_summary=args.price_summary,
                              reviewed_budget_sha256=args.reviewed_budget_sha256)

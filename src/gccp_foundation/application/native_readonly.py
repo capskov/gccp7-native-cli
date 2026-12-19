@@ -10,21 +10,31 @@ import re
 from time import perf_counter_ns
 
 from .native_cli import Rejected, digest
-from .native_build import TEMPLATES, profile_path, compile_bridge
+from .native_build import TEMPLATES, profile_path, compile_bridge, BUDGET_PROFILE
 from .native_runtime import render_transport
 from .ports import SessionContext
 from gccp_foundation.execution.profiles import RuntimeProfile, file_sha256
-from gccp_foundation.execution.session import exact_project_window, file_identity
+from gccp_foundation.execution.session import exact_project_window, file_identity, PROJECT_TITLES
 from gccp_foundation.adapters.native_windows.desktop import WindowsDesktop
 
 
 def document_format(path):
     suffix = path.suffix.lower()
-    if suffix not in ('.gpb6', '.gpb7'):
-        raise Rejected('READ_FORMAT_UNSUPPORTED', 'Only validated GPB6/GPB7 archives may be observed')
+    if suffix not in ('.gpb6', '.gpb7', '.gbq7'):
+        raise Rejected('READ_FORMAT_UNSUPPORTED', 'Only GPB6, GPB7 and BJ2021 GBQ7 are supported')
+    budget = suffix == '.gbq7'
     try:
         with ZipFile(path) as archive:
             names = set(archive.namelist())
+            if budget:
+                entries = archive.infolist()
+                if (len(names)!=len(entries) or len(entries)>2048 or path.stat().st_size>128<<20
+                        or sum(i.file_size for i in entries)>256<<20
+                        or any(i.flag_bits&1 or i.compress_type not in (0,8) for i in entries)
+                        or not {'GSPFiles/Config.ini','GSPFiles/BidEditorGBQ.GSP'} <= names
+                        or not any(re.fullmatch(r'GSPFiles/GBQ_\d+\.GSP',n) for n in names)
+                        or set(re.findall(rb'(?m)^ClassificationID=([^\r\n]*)',archive.read('GSPFiles/Config.ini')))!={b'BJ2021'}):
+                    raise Rejected('READ_FORMAT_INVALID','Expected an unencrypted BJ2021 budget archive')
             if not {'Overview.ini', 'GSPFiles/Config.ini', 'GSPFiles/Bid.GSP'} <= names or archive.testzip():
                 raise Rejected('READ_FORMAT_INVALID', 'Archive identity or CRC invalid; no injection')
             raw = archive.read('Overview.ini')
@@ -32,13 +42,20 @@ def document_format(path):
                 overview = raw.decode('utf-8-sig')
             except UnicodeDecodeError:
                 overview = raw.decode('gb18030')
-    except BadZipFile as exc:
+    except (BadZipFile,OSError) as exc:
         raise Rejected('READ_FORMAT_INVALID', 'Not a verified project archive; no injection') from exc
-    ini = configparser.ConfigParser()
-    ini.read_string(overview)
-    fields = dict(ini['General'])
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        ini.read_string(overview)
+        fields = dict(ini['General'])
+    except (configparser.Error,KeyError) as exc:
+        raise Rejected('READ_FORMAT_INVALID','Invalid project metadata') from exc
     major = '6.' if suffix == '.gpb6' else '7.'
-    if not fields.get('version', '').startswith(major) or fields.get('gbqfiletype') != '1000':
+    if budget:
+        if (fields.get('version') not in ('7.5000.2.3','7.5000.2.4') or fields.get('region')!='BeiJing'
+                or fields.get('gbqfiletype')!='2500' or ini.get('PrivateData','Encrypt',fallback=None)!='0'):
+            raise Rejected('READ_DOCUMENT_TYPE_UNVERIFIED','Budget metadata does not match BJ2021 GBQ7')
+    elif not fields.get('version', '').startswith(major) or fields.get('gbqfiletype') != '1000':
         raise Rejected('READ_DOCUMENT_TYPE_UNVERIFIED', 'Archive version/type does not match validated estimate documents; no injection')
     return dict(extension=suffix, archive_version=fields['version'], region=fields.get('region'),
                 file_type=fields['gbqfiletype'], description=fields.get('description'), overview=overview,
@@ -54,9 +71,50 @@ def unique_window(desktop, profile, path):
     if Path(proc['executable']).resolve() != Path(profile.process_executable).resolve():
         raise Rejected('READ_HOST_UNSUPPORTED', 'Window executable is not the fingerprint-verified host')
     if any(w['pid'] == proc['pid'] and w['hwnd'] != window['hwnd'] and not w['owner']
-           and w['title'].endswith(' - 广联达概算计价') for w in desktop.windows()):
+           and w['title'].removesuffix(' (Injected by GammaRay)').endswith(PROJECT_TITLES) for w in desktop.windows()):
         raise Rejected('READ_SHARED_HOST', 'Multiple project windows in one process are unsupported')
     return window, proc
+
+
+def check_binding(workcopy, expected_sha256):
+    """Inspect the archive and installed profile without starting a worker or a session."""
+    path = workcopy.resolve(strict=True)
+    if path.suffix.lower() not in ('.gpb7','.gbq7') or not re.fullmatch(r'[0-9a-fA-F]{64}',expected_sha256):
+        raise Rejected('BIND_INPUT_INVALID','Expected GPB7 or GBQ7 and its SHA256')
+    if file_sha256(path)!=expected_sha256.lower():
+        raise Rejected('READ_FILE_CHANGED','Reviewed SHA256 mismatch')
+    fmt = document_format(path)
+    budget = fmt['extension']=='.gbq7'
+    profile = RuntimeProfile.load(profile_path(BUDGET_PROFILE,allow_budget=True) if budget else profile_path())
+    components = profile.verify()
+    desktop = WindowsDesktop()
+    window_status = 'not_open'
+    if any(exact_project_window(w,path) for w in desktop.windows()):
+        unique_window(desktop,profile,path)
+        window_status = 'matched'
+    if file_sha256(path)!=expected_sha256.lower():
+        raise Rejected('READ_FILE_CHANGED','File changed during preflight')
+    return dict(status='checked',archive_version=fmt['archive_version'],file_type=fmt['file_type'],
+                sha256=expected_sha256.lower(),profile=profile.profile_id,host=Path(profile.process_executable).name,
+                matched_components=len(components),window=window_status,license='not_checked',
+                business_dispatches=0,write_ready=False)
+
+
+def checked_budget(capture, unit):
+    """Match the selected leaf, not a unit mentioned anywhere in the project tree."""
+    trees = capture.get('navigation_inventory',{}).get('trees',[])
+    paths = [r for t in trees if t.get('complete') for r in t['rows']
+             if r.get('path') and r['path'][-1]==unit and len(r['path'])>=2]
+    if (not unit or len(paths)!=1 or not paths[0].get('current')
+            or any(r is not paths[0] and r.get('path',[])[:len(paths[0]['path'])]==paths[0]['path']
+                   for t in trees for r in t.get('rows',[]))):
+        raise Rejected('BUDGET_UNIT_MISMATCH','Select one verified budget unit before binding')
+    headers = ['编码','类别','名称','单位','工程量表达式','含量','工程量','单价','合价','全费合价','单位指标','汇总类别','备注']
+    tables = [t for t in capture['tables'] if t['headers']==headers and t['complete']]
+    if (len(tables)!=1 or not tables[0]['rows'] or any(len(r['values'])!=len(headers) for r in tables[0]['rows'])
+            or len({r['row_path_session_only'] for r in tables[0]['rows']})!=len(tables[0]['rows'])):
+        raise Rejected('BUDGET_SCHEMA_UNVERIFIED','The budget columns differ from the supported quantity schema')
+    return tables[0]
 
 
 def validate_view_schema(tab, capture):
@@ -232,7 +290,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     if file_sha256(path) != expected_sha256.lower():
         raise Rejected('READ_FILE_CHANGED', 'Reviewed SHA256 mismatch')
     fmt = document_format(path)
-    profile_file = profile_path()
+    profile_file = profile_path(BUDGET_PROFILE,allow_budget=True) if fmt['extension']=='.gbq7' else profile_path()
     profile = RuntimeProfile.load(profile_file)
     components = profile.verify()  # Must precede creation/loading of native bridge.
     desktop = WindowsDesktop()

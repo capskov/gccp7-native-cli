@@ -27,11 +27,15 @@ def file_identity(path):
     return f"{stat.st_dev}:{stat.st_ino}"
 
 
+PROJECT_TITLES = (" - 广联达概算计价", " - 广联达预算计价")
+
+
 def exact_project_window(window, path):
     path = Path(path).resolve()
     title = window["title"].removesuffix(" (Injected by GammaRay)").replace("\\", "/")
     expected = f"{path.stem} - {path.parent.as_posix()} - "
-    return title.casefold().startswith(expected.casefold()) and title.endswith(" - 广联达概算计价") and not window["owner"]
+    suffix = PROJECT_TITLES[1 if path.suffix.lower()=='.gbq7' else 0]
+    return title.casefold().startswith(expected.casefold()) and title.endswith(suffix) and not window["owner"]
 
 
 @contextmanager
@@ -90,7 +94,8 @@ class SessionManager:
         """
         self.profile.verify()
         path = Path(workcopy).resolve(strict=True)
-        if path.suffix.casefold() != '.gpb7' or file_sha256(path) != expected_sha256:
+        suffix = '.gbq7' if self.profile.profile_id == 'gccp7-bj2021-budget' else '.gpb7'
+        if path.suffix.casefold() != suffix or file_sha256(path) != expected_sha256:
             raise error('PROJECT_IDENTITY_MISMATCH', 'Reviewed open-workcopy digest mismatch')
         windows = [w for w in self.desktop.windows() if exact_project_window(w, path)]
         if len(windows) != 1 or not windows[0]['enabled']:
@@ -471,7 +476,7 @@ class SessionManager:
         if Path(proc["executable"]).resolve() != Path(self.profile.process_executable).resolve():
             raise error("PROFILE_MISMATCH", "Project window belongs to an unexpected executable")
         if any(w["pid"] == window["pid"] and w["hwnd"] != window["hwnd"] and not w["owner"]
-               and w["title"].removesuffix(" (Injected by GammaRay)").endswith(" - 广联达概算计价")
+               and w["title"].removesuffix(" (Injected by GammaRay)").endswith(PROJECT_TITLES)
                for w in self.desktop.windows()):
             raise error("PROJECT_IDENTITY_MISMATCH", "Do not manage a process shared with another project")
         session = SessionContext(project_id, "session." + uuid.uuid4().hex, proc["pid"],

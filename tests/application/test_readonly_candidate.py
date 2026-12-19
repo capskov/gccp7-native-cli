@@ -23,8 +23,12 @@ class ReadOnlyCandidateTests(unittest.TestCase):
                 self.assertEqual(f['archive_version'],version)
                 self.assertEqual(f['description'],'测试概算')
     def test_unknown_extension_denied(self):
-        with self.assertRaisesRegex(Rejected,'validated GPB6'):
-            document_format(Path('unknown.gbq7'))
+        with self.assertRaisesRegex(Rejected,'GPB6'):
+            document_format(Path('unknown.gbx7'))
+    def test_estimate_renamed_to_budget_denied(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(Rejected):
+                document_format(self.archive(d,'renamed.gbq7'))
     def test_archive_version_mismatch_denied(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(Rejected,'version/type'):

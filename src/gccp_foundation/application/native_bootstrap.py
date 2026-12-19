@@ -77,6 +77,23 @@ def budget_rows_sha256(capture):
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
+def verify_budget_stage(meta,ctx,runtime_root,capture,*,saving=False):
+    """Require the same unit and immutable disk snapshot for a single reviewed change."""
+    from .native_readonly import read_open, checked_budget
+    unit = meta.get('budget_unit')
+    source = meta.get('budget_source_sha256')
+    expected = meta.get('budget_edited_sha256' if saving else 'budget_rows_sha256')
+    if not unit or not source or not expected or (not saving and meta.get('budget_edited_sha256')):
+        raise Rejected('BUDGET_STAGE_INVALID','No matching reviewed budget stage')
+    if budget_rows_sha256(capture)!=expected:
+        raise Rejected('BUDGET_CHANGED','Live budget no longer matches the reviewed table')
+    check = read_open(Path(meta['workcopy_path']),source,runtime_root)['capture']
+    checked_budget(check,unit)
+    if (check['pid']!=ctx.pid or check['created_filetime']!=ctx.created_filetime
+            or budget_rows_sha256(check)!=expected):
+        raise Rejected('BUDGET_CHANGED','Budget or unit changed during preflight')
+
+
 def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *,
                           accept_price_updates=False, reviewed_budget_sha256=None):
     meta = json.loads(row['metadata'])
@@ -119,7 +136,7 @@ def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *,
     return evidence.get('changed_price_rows')
 
 
-def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_inspector=None,
+def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=None, refresh_from_inspector=None,
               accept_price_updates=False, price_summary=False, reviewed_budget_sha256=None):
     if reviewed_budget_sha256 is not None and (refresh_from_inspector is None or accept_price_updates
             or not re.fullmatch(r'[0-9a-fA-F]{64}', reviewed_budget_sha256)):
@@ -132,8 +149,20 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_in
     workcopy = workcopy.resolve(strict=True)
     if file_sha256(workcopy) != expected_sha256:
         raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Reviewed workcopy digest differs')
+    review = None
+    if workcopy.suffix.lower()=='.gbq7':
+        from .native_build import BUDGET_PROFILE
+        from .native_readonly import read_open, checked_budget
+        if not budget_unit or refresh_from_inspector or price_summary or accept_price_updates or reviewed_budget_sha256:
+            raise Rejected('BUDGET_BIND_SCOPE','GBQ7 requires --budget-unit, without refresh or price options')
+        review = read_open(workcopy,expected_sha256,runtime_root)['capture']
+        reviewed = checked_budget(review,budget_unit)
+        profile = profile_path(BUDGET_PROFILE,allow_budget=True)
+    elif budget_unit is not None:
+        raise Rejected('BUDGET_BIND_SCOPE','--budget-unit only applies to GBQ7')
+    else:
+        profile = profile_path()
     toolchain()
-    profile = profile_path()
     store = Ledger(state)
     try:
         initialize_commands(store)
@@ -142,6 +171,8 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_in
                       if Path(json.loads(p['metadata']).get('workcopy_path', '')).resolve() == workcopy]
         if len(registered) > 1:
             raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Conflicting project registrations')
+        if review is not None and registered:
+            raise Rejected('BUDGET_ALREADY_REGISTERED','Use the original session and receipt, not a new baseline')
         if refresh_from_inspector is not None and not registered:
             raise Rejected('PROJECT_NOT_BOUND', 'Refresh requires the original project ledger')
         project_id = registered[0]['project_id'] if registered else manager.adopt_open_workcopy(workcopy, expected_sha256)
@@ -178,6 +209,9 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_in
                 budget = {'rows': []}
             else:
                 budget = table(capture, '工程量表达式')
+                if review is not None and (review['pid']!=ctx.pid or review['created_filetime']!=ctx.created_filetime
+                        or reviewed['headers']!=budget['headers'] or reviewed['rows']!=budget['rows']):
+                    raise Rejected('BUDGET_BIND_CHANGED','Budget changed during binding')
             if capture['pid'] != ctx.pid or capture['created_filetime'] != ctx.created_filetime or not capture['callback_on_app_thread']:
                 raise Rejected('SESSION_CHANGED', 'Inspector result does not match the bound session')
             manager.validate_session(ctx)
@@ -194,6 +228,11 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, refresh_from_in
                        if r['depth'] == 1 and r['values'][1] == '部' and r['values'][12]]
             result = dict(project_id=project_id, inspector=str(manifest), parents=parents,
                           budget_rows=len(budget['rows']), business_dispatches=0)
+            if review is not None:
+                metadata.update(budget_unit=budget_unit,budget_rows_sha256=budget_rows_sha256(capture),
+                                budget_source_sha256=expected_sha256)
+                manager._metadata(project_id,metadata)
+                result.update(budget_unit=budget_unit,scope='GBQ7 single quantity pilot')
             if price_summary:
                 result['summary_rows'] = summary_rows
             if changed_price_rows is not None:

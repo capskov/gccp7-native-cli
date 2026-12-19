@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 
-from .native_build import TEMPLATES, compile_bridge, profile_path, with_sdk_boundary
+from .native_build import TEMPLATES, compile_bridge, profile_path, with_sdk_boundary, BUDGET_PROFILE
 from .native_cli import Rejected, digest, encoded, initialize_commands, runtime_config
 from .native_delete import load_bridge, save_result
 from .native_runtime import _replace, displayed_quantity, normalize_quantity, render_transport
@@ -181,6 +181,15 @@ def build_material_bridge(directory, command, meta, profile, *, operation='mater
     return load_bridge(directory)
 
 
+def check_budget_quantity(material,request):
+    if (len(material)!=13 or material[1]!='定' or material[3]!='m3'
+            or not re.fullmatch(r'\d+(?:\.\d{1,4})?',material[4])
+            or not re.fullmatch(r'\d+(?:\.\d{1,4})?',material[6])
+            or Decimal(material[4])!=Decimal(material[6]) or Decimal(material[4])<=0
+            or Decimal(request['value'])<=0 or Decimal(request['value'])==Decimal(material[4])):
+        raise Rejected('BUDGET_QUANTITY_SCOPE','Only a plain positive m3 quantity with matching display is supported')
+
+
 def edit_material(state, runtime_root, request, *, check_only=False):
     command = request['command_id']
     formula_edit = request['field'] == 'quantity-expression'
@@ -232,8 +241,12 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     return {**json.loads(prior['result']), 'receipt_only': True}
                 raise Rejected('COMMAND_ALREADY_RECORDED', 'Check the existing command receipt before any further write')
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
-            profile = profile_path(ctx.profile_id)
-            meta = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile)).validate_session(ctx)
+            is_budget = ctx.profile_id == BUDGET_PROFILE
+            if is_budget and request['field']!='quantity':
+                raise Rejected('BUDGET_QUANTITY_SCOPE','Only the quota-quantity command is enabled for GBQ7')
+            profile = profile_path(ctx.profile_id,allow_budget=True) if is_budget else profile_path(ctx.profile_id)
+            manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile))
+            meta = manager.validate_session(ctx)
             if (meta.get('dirty') or store.load_pending(project_id) or NativeSaveAttempts(store).active(project_id)
                     or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'",
                                         (project_id,)).fetchone()):
@@ -337,6 +350,12 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     raise Rejected('QUOTA_PRICE_TARGET_MISMATCH', 'Only an exact supplemental item may receive a reviewed unit price')
                 expected_quantity = Decimal(material[6])
             elif quota_edit:
+                if is_budget:
+                    from .native_bootstrap import budget_rows_sha256, verify_budget_stage
+                    check_budget_quantity(material,request)
+                    if sum(row['values'][:4]==material[:4] for row in budget['rows'])!=1:
+                        raise Rejected('BUDGET_QUANTITY_SCOPE','The target code, category, name and unit must be unique')
+                    verify_budget_stage(meta,ctx,runtime_root,before)
                 if (len(material) != 13 or material[1] not in ('定', '换', '补')
                         or material[:4] != [request['quota_code'], material[1],
                         request['quota_name'], request['quota_unit']]
@@ -481,6 +500,9 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 result.update(status=status, evidence_id=evidence, business_dispatches=1,
                               target_path=path, ipc_records=bridge.records)
                 result['quota' if quota_edit else 'material'] = actual
+                if is_budget:
+                    meta['budget_edited_sha256'] = budget_rows_sha256(after)
+                    manager._metadata(project_id,meta)
                 if formula_edit:
                     result.update(expression_verified=True, expression=request['value'],
                                   evaluated_quantity=request['evaluated_quantity'])

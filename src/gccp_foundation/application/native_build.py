@@ -14,11 +14,14 @@ from gccp_foundation.application.native_cli import Rejected
 RESOURCES = Path(__file__).resolve().parents[1] / 'resources'
 TEMPLATES = RESOURCES / 'native'
 PROFILE_ID = 'gccp7-bj2025-local-session'
+BUDGET_PROFILE = 'gccp7-bj2021-budget'
 
 
-def profile_path(profile_id=PROFILE_ID):
+def profile_path(profile_id=PROFILE_ID, *, allow_budget=False):
+    if profile_id == BUDGET_PROFILE and allow_budget:
+        return RESOURCES / 'profiles' / (BUDGET_PROFILE + '.json')
     if profile_id != PROFILE_ID:
-        raise Rejected('PROFILE_UNSUPPORTED', 'This release supports only the bundled reviewed GCCP7 profile')
+        raise Rejected('PROFILE_UNSUPPORTED', 'Profile not enabled for this operation')
     from gccp_foundation.domain.errors import FoundationError
     from gccp_foundation.execution.profiles import RuntimeProfile
 

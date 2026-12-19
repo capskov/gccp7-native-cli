@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from .native_build import TEMPLATES, compile_bridge, profile_path
+from .native_build import TEMPLATES, compile_bridge, profile_path, BUDGET_PROFILE
 from .native_cli import Rejected, digest, encoded, initialize_commands, save_timeout_seconds
 from .native_delete import load_bridge, save_result
 from .native_runtime import render_transport
@@ -61,7 +61,10 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
                     return {**json.loads(prior['result']), 'receipt_only': True, 'new_save_dispatches': 0}
                 raise Rejected('COMMAND_ALREADY_RECORDED', 'Inspect the original Save receipt before continuing')
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
-            profile = profile_path(ctx.profile_id)
+            is_budget = ctx.profile_id == BUDGET_PROFILE
+            if is_budget and price_summary:
+                raise Rejected('BUDGET_SAVE_SCOPE','Price-summary saving is not supported for GBQ7')
+            profile = profile_path(ctx.profile_id,allow_budget=True) if is_budget else profile_path(ctx.profile_id)
             manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile))
             meta = manager.validate_session(ctx)
             if (meta.get('dirty') or store.load_pending(project_id) or NativeSaveAttempts(store).active(project_id)
@@ -91,6 +94,9 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
             if after_section:
                 from .native_section_run import check_section_save
                 audit = check_section_save(store, manager, ctx, before, after_section)
+            if is_budget:
+                from .native_bootstrap import verify_budget_stage
+                verify_budget_stage(meta,ctx,runtime_root,before,saving=True)
             if check_only:
                 return dict(status='checked', save_dispatches=0, **binding, **{count_key: len(rows)})
             manager.validate_session(ctx)
@@ -115,6 +121,9 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
                 waiting = time.perf_counter()
                 saved_hash = wait_for_saved_workcopy(path, original_hash, timeout=timeout, early_detection=True)
                 result['disk_wait_ms'] = round((time.perf_counter()-waiting)*1000)
+                if is_budget:
+                    from .native_readonly import document_format
+                    document_format(path)
                 after = bridge.call('inspect', timeout=30)
                 checked_snapshot(after, ctx)
                 if snapshot(after) != rows or file_sha256(path) != saved_hash:
