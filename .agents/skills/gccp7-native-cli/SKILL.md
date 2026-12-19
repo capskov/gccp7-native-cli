@@ -12,6 +12,10 @@ If Windows shell output garbles Chinese, read the exact Markdown file with Power
 and interpret the JSON escapes. Keep the pipeline output directly; do not use `[Console]` methods, recursive search, or `rg`.
 For example, do this for this SKILL.md first if its headings are unreadable.
 
+## 先分清预算与概算
+
+统一用正式包的 `gccp`，先用 `gccp --version` 核对版本。GPB6/GPB7 走概算；GBQ7 仅走北京 BJ2021 预算兼容流程，先读 `docs/bj2021-budget-pilot.md`，不从旧实验目录启动，不套用概算的批量写入或调价。
+
 ## 先守住执行范围
 
 - 确认授权的工程、单位工程、预算书、目标分部和当前行。未要求业务写入时保持只读；实机验证只使用授权测试工程。首次执行先核对 `gccp --version`、`gccp doctor` 和实际命令帮助；安装路径优先查同级 `references/local-installation.md`（如有）。不同版本或不明确的能力不猜。
@@ -22,7 +26,7 @@ For example, do this for this SKILL.md first if its headings are unreadable.
 
 - 有未决命令先用 `command-status` 查原账本，按 `docs/diagnostics.md` 核对。缺少证据时停止写入，不用新命令号重试。
 - 整份编审先用 `docs/estimate-check.md` 联查预算、取费和人材机。连续读现场见 `docs/read-session.md`。在同一快照上用 `estimate-report --template-review` 认清已有价源，再按 `docs/template-plan.md` 用 `template-plan` 统一规划。先检查 skipped、guidance 和覆盖范围。只有已复核的首批可转入执行。重套对比不授权清旧行。
-- 已有变更表先按 `docs/estimate-workflow.md` 核对差异。只涉及一个单位的明确改量见 `docs/quantity-workflow.md`。只补新行见 `docs/section-run.md`。同号多规格或需复制时先按 `docs/quota-reuse.md` 用 `quota-reuse-plan` 和当前工料机消歧。0.5 开发版已有完整联查且只需判断现有变体时，先用 `--estimate` 预筛。同一视图已有多次扫描时可重复给 `--resources`，另核主材当前含量、原始含量和锁量。改量和复制仍需明细，预筛不授权写入。不把材料变体当作普通缺项再套一次。
+- 已有变更表先按 `docs/estimate-workflow.md` 核对差异。只涉及一个单位的明确改量见 `docs/quantity-workflow.md`。只补新行见 `docs/section-run.md`。同号多规格或需复制时先按 `docs/quota-reuse.md` 用 `quota-reuse-plan` 和当前工料机消歧。0.5 系列已有完整联查且只需判断现有变体时，先用 `--estimate` 预筛。同一视图已有多次扫描时可重复给 `--resources`，另核主材当前含量、原始含量和锁量。改量和复制仍需明细，预筛不授权写入。不把材料变体当作普通缺项再套一次。
 - 每批核原回执与新快照，换页后重新取当前上下文。优先处理 next_action 中的阻塞和资源待核。数量已达标仍要核价源、取费、保存结果及范围。旧版缺少相应命令时报告版本和缺口，不跨版本套用参数。
 
 ## 按任务读

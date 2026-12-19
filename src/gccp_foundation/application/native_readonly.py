@@ -290,7 +290,11 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     if file_sha256(path) != expected_sha256.lower():
         raise Rejected('READ_FILE_CHANGED', 'Reviewed SHA256 mismatch')
     fmt = document_format(path)
-    profile_file = profile_path(BUDGET_PROFILE,allow_budget=True) if fmt['extension']=='.gbq7' else profile_path()
+    is_budget = path.suffix.lower() == '.gbq7'
+    if is_budget and (estimate_review or recheck_estimate is not None or session is not None
+                      or unit_budgets is not None or compare_units is not None):
+        raise Rejected('BUDGET_READ_SCOPE', 'GBQ7 supports a verified single-unit read, not estimate review or batch sessions')
+    profile_file = profile_path(BUDGET_PROFILE, allow_budget=True) if is_budget else profile_path()
     profile = RuntimeProfile.load(profile_file)
     components = profile.verify()  # Must precede creation/loading of native bridge.
     desktop = WindowsDesktop()

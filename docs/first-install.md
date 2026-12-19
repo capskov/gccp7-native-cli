@@ -1,5 +1,7 @@
 # 新电脑安装与验收
 
+升级后一律用同一个 `gccp` 命令和随包 Skill；先核对 `gccp --version` 与 `gccp doctor`。GPB6/GPB7 走概算，GBQ7 先看 [北京 BJ2021 预算兼容](bj2021-budget-pilot.md)。不要将旧试验目录加入 PATH 或 PYTHONPATH。
+
 从 [GitHub Releases](https://github.com/capskov/gccp7-native-cli/releases/latest) 下载 Windows Build ZIP 和 SHA256SUMS.txt，核对哈希后解压。ZIP 含 CLI、独立查价助手、统一的 GCCP7 Codex 技能和参考文档。安装需要 Windows x64、Python 3.12 x64、已激活的广联达 GCCP7 和 C++ 构建工具。
 
 ## 配置

@@ -17,7 +17,7 @@ options:
 
 ~~~text
 usage: gccp bind [-h] --state STATE --runtime-root RUNTIME_ROOT --workcopy WORKCOPY
-                 --expected-sha256 EXPECTED_SHA256
+                 --expected-sha256 EXPECTED_SHA256 [--check-only] [--budget-unit BUDGET_UNIT]
                  [--refresh-from-inspector REFRESH_FROM_INSPECTOR]
                  [--reviewed-budget-sha256 REVIEWED_BUDGET_SHA256] [--accept-price-updates]
                  [--price-summary]
@@ -28,6 +28,9 @@ options:
   --runtime-root RUNTIME_ROOT
   --workcopy WORKCOPY
   --expected-sha256 EXPECTED_SHA256
+  --check-only          Check archive, host and window only; no binding or writes
+  --budget-unit BUDGET_UNIT
+                        GBQ7 only: exact current BJ2021 budget unit name
   --refresh-from-inspector REFRESH_FROM_INSPECTOR
                         Refresh the same open project after a disk replacement with unchanged
                         verified budget

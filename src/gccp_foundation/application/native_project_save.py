@@ -62,8 +62,8 @@ def save_project(state, runtime_root, project_id, command_id, timeout, *, check_
                 raise Rejected('COMMAND_ALREADY_RECORDED', 'Inspect the original Save receipt before continuing')
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
             is_budget = ctx.profile_id == BUDGET_PROFILE
-            if is_budget and price_summary:
-                raise Rejected('BUDGET_SAVE_SCOPE','Price-summary saving is not supported for GBQ7')
+            if is_budget and (price_summary or after_batch is not None or after_section is not None):
+                raise Rejected('BUDGET_SAVE_SCOPE','GBQ7 does not support price-summary or batch-based saving')
             profile = profile_path(ctx.profile_id,allow_budget=True) if is_budget else profile_path(ctx.profile_id)
             manager = SessionManager(store, WindowsDesktop(), RuntimeProfile.load(profile))
             meta = manager.validate_session(ctx)

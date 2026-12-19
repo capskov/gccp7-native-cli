@@ -7,7 +7,8 @@
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **开发主线** `0.5.0.dev1` · **保留本地候选** `0.4.0rc1`（未发布） · **最近发布标签** `v0.3.6`（Windows x64，限定已验证广联达构建） · [实机验证与发布范围](docs/architecture.md) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **正式版 v0.5.1**（Windows x64） · [下载与校验](https://github.com/capskov/gccp7-native-cli/releases/latest) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.5.1）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
 
 整份概算先看[开工路线与工具选择](docs/estimating/efficiency.md)。用[完整联查](docs/estimate-check.md)判断取费和价源能否沿用，再把目标汇成[分批计划](docs/template-plan.md)。单项已确定时直接查对应命令。
 
