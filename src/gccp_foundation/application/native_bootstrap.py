@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -77,6 +78,11 @@ def budget_rows_sha256(capture):
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
+def require_writable_budget(path):
+    if not path.stat().st_mode & stat.S_IWRITE:
+        raise Rejected('BUDGET_FILE_READ_ONLY','Use a writable GBQ7 test copy. Keep the original unchanged.')
+
+
 def verify_budget_stage(meta,ctx,runtime_root,capture,*,saving=False):
     """Require the same unit and immutable disk snapshot for a single reviewed change."""
     from .native_readonly import read_open, checked_budget
@@ -87,7 +93,9 @@ def verify_budget_stage(meta,ctx,runtime_root,capture,*,saving=False):
         raise Rejected('BUDGET_STAGE_INVALID','No matching reviewed budget stage')
     if budget_rows_sha256(capture)!=expected:
         raise Rejected('BUDGET_CHANGED','Live budget no longer matches the reviewed table')
-    check = read_open(Path(meta['workcopy_path']),source,runtime_root)['capture']
+    path = Path(meta['workcopy_path'])
+    require_writable_budget(path)
+    check = read_open(path,source,runtime_root)['capture']
     checked_budget(check,unit)
     if (check['pid']!=ctx.pid or check['created_filetime']!=ctx.created_filetime
             or budget_rows_sha256(check)!=expected):
@@ -155,6 +163,7 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=Non
         from .native_readonly import read_open, checked_budget
         if not budget_unit or refresh_from_inspector or price_summary or accept_price_updates or reviewed_budget_sha256:
             raise Rejected('BUDGET_BIND_SCOPE','GBQ7 requires --budget-unit, without refresh or price options')
+        require_writable_budget(workcopy)
         review = read_open(workcopy,expected_sha256,runtime_root)['capture']
         reviewed = checked_budget(review,budget_unit)
         profile = profile_path(BUDGET_PROFILE,allow_budget=True)
@@ -224,8 +233,8 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=Non
             manifest.write_text(json.dumps(dict(runtime_kind='inspector', channel='native_qt_business',
                 live_candidate_check_required=True, worker=worker, worker_sha256=pins[worker],
                 artifact_sha256=pins), ensure_ascii=False, indent=2)+'\n',encoding='utf-8')
-            parents = [{'id':r['values'][12], 'name':r['values'][2]} for r in budget['rows']
-                       if r['depth'] == 1 and r['values'][1] == '部' and r['values'][12]]
+            parents = [{'id':r['values'][-1], 'name':r['values'][2]} for r in budget['rows']
+                       if r['depth'] == 1 and r['values'][1] == '部' and r['values'][-1]]
             result = dict(project_id=project_id, inspector=str(manifest), parents=parents,
                           budget_rows=len(budget['rows']), business_dispatches=0)
             if review is not None:

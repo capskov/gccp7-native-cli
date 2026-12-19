@@ -109,7 +109,7 @@ def checked_budget(capture, unit):
             or any(r is not paths[0] and r.get('path',[])[:len(paths[0]['path'])]==paths[0]['path']
                    for t in trees for r in t.get('rows',[]))):
         raise Rejected('BUDGET_UNIT_MISMATCH','Select one verified budget unit before binding')
-    headers = ['编码','类别','名称','单位','工程量表达式','含量','工程量','单价','合价','全费合价','单位指标','汇总类别','备注']
+    from .native_worker_support import GBQ_HEADERS as headers
     tables = [t for t in capture['tables'] if t['headers']==headers and t['complete']]
     if (len(tables)!=1 or not tables[0]['rows'] or any(len(r['values'])!=len(headers) for r in tables[0]['rows'])
             or len({r['row_path_session_only'] for r in tables[0]['rows']})!=len(tables[0]['rows'])):

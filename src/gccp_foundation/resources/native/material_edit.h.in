@@ -189,11 +189,27 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
     QWidget *budgetWidget = nullptr;
     int count = 0;
     int resourceCount = 0;
+    const auto gbqHeaders = target["budget_headers"].toArray();
+    const bool gbq = target.contains("budget_headers");
+    if (gbq && (gbqHeaders.size() != 15 || target["column"].toInt(-1) != 5 ||
+            (op != "material.check" && op != "material.edit"))) {
+        error = "budget_quantity_only"; return false;
+    }
     if (getter) for (auto widget : QApplication::allWidgets()) {
         if (!widget->isVisible() || !widget->inherits("GTPGSPTableView")) continue;
         auto view = widget->qt_metacast("GlodonAbstractItemView");
         auto candidate = view ? getter(view) : nullptr;
-        if (!candidate || candidate->thread() != qApp->thread() || candidate->columnCount() != 13) continue;
+        if (!candidate || candidate->thread() != qApp->thread()) continue;
+        if (gbq) {
+            if (candidate->columnCount() != gbqHeaders.size()) continue;
+            int i = 0;
+            while (i < gbqHeaders.size() && candidate->headerData(i, Qt::Horizontal).toString() == gbqHeaders.at(i).toString()) ++i;
+            if (i == gbqHeaders.size()) {
+                model = candidate; budgetView = view; budgetWidget = widget; ++count;
+            }
+            continue;
+        }
+        if (candidate->columnCount() != 13) continue;
         if (candidate->headerData(4, Qt::Horizontal).toString() == "工程量表达式") {
             model = candidate; budgetView = view; budgetWidget = widget; ++count;
         }
@@ -300,7 +316,7 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         return true;
     }
     const auto expectedKind = target["material"].toArray().at(1).toString();
-    QString editKind = "主";
+    QString editKind = gbq ? "标" : "主";
     if (col == 2 && expectedKind == "部") editKind = "部";
     if (col == 4 || col == 12 || (col == 2 && expectedKind == "定")) editKind = "定";
     if ((col == 2 || col == 4 || col == 12) && expectedKind == "换") editKind = "换";

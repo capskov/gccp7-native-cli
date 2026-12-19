@@ -1,29 +1,30 @@
 # 北京 BJ2021 预算兼容实验
 
-基于 207c92c 的 GCCP7 Native CLI 0.3.4，在单独目录开发 0.3.4+budget.1。未替换默认 gccp。功能状态如下。
+统一使用正式包的 `gccp`。本文描述从 0.3.4 试验移植到 0.5.1 的受限预算兼容能力；下表的原厂实机记录来自旧试验，不等于所有能力均在 0.5.1 重新验证。
 
 |环节|实测状态|
 |---|---|
 |GBQ7 归档及主程序识别|北京模板 7.5000.2.3、文件类型 2500、GYS64 及六组件校验通过|
 |概算兼容|GPB7 文件类型 1000、GBE64 预检通过，原 0.3.4 仍独立部署|
-|预算现场绑定|授权错误 -516 后没有可用的目标窗口，现场绑定未完成|
-|改量、保存、重开|仅有开发代码和离线校验，未在 GYS64 实机通过|
+|预算现场绑定|已实测 GYS64、当前单位树叶节点和 15 列预算书。绑定及改量、保存前检查只读属性|
+|改量、保存、重开|一份 BJ2021 双单位预算，普通标类 m3 定额改量一次，保存一次，由另一 GYS64 进程打开等字节副本核对通过。旧版 .3 保存为 .4|
 
 ## 本地预检
 
 在项目目录运行。仅对可信、经授权的测试副本操作。示例不建立会话、不修改工程，不会启动广联达。请用原件创建副本时记录的 SHA-256，若文件升级而发生变化，必须另行核对实际版本、备份和造价。不要将当前摘要直接当作已核对的原始摘要。
 
 ~~~powershell
-$env:PYTHONPATH = (Resolve-Path -LiteralPath '.\src').Path
-$py = (Resolve-Path -LiteralPath '..\gccp7-native-cli-inputs\cli-env\Scripts\python.exe').Path
-& $py -B -m gccp_foundation --version
-& $py -B -m unittest discover -s tests/application
-& $py -B -m gccp_foundation bind --check-only --workcopy $copy --expected-sha256 $reviewedHash --state $state --runtime-root $runtime
+gccp --version
+gccp bind --check-only --workcopy $copy --expected-sha256 $reviewedHash --state $state --runtime-root $runtime
 ~~~
 
-PYTHONPATH 仅限该开发终端，结束后关闭此终端，不更改用户环境变量。在新的普通终端运行 gccp --version 应仍为 0.3.4。
+先确认版本为 0.5.1。不要设置 PYTHONPATH 指向旧预算试验目录。
 
-## 恢复授权后的实机顺序
+## 实机顺序
+
+如果原件带 Windows 只读属性，复制可能继承该属性。仅对新建可写测试副本绑定。只读原件仍可由 read-open 观察。保存按钮可用不能证明文件可写。一次只读副本实测触发了原厂拒绝保存通知，命令最终为 NEEDS_RECONCILIATION，磁盘摘要未变。不得重派。
+
+预算书采用从 1 开始的列号，专业第 4 列，单位第 5 列，表达式第 6 列，显示量第 7 列，备注第 15 列。仅对预算配置启用该结构。若表达式是公式，即便显示量是数字也必须停止。
 
 1. 在已授权的广联达预算计价程序中打开指定测试副本。用开发版 read-open 核查当前单位、预算书列和整表。先确认当前选中的工程树叶节点和表结构。缺少任何字段即停止，不将概算表结构假定为预算表结构。
 2. 对应的 bind 增加 --budget-unit 参数，值为当前单位工程的完整名称。绑定先以独立只读观察核对选中单位及完整表，再用原有绑定读回同一进程、同一预算。预算实验不支持刷新已有基准、价格汇总或复用已注册副本。

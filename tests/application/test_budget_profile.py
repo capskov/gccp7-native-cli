@@ -27,8 +27,8 @@ class BudgetTests(unittest.TestCase):
         self.make()
         self.window=dict(pid=5,hwnd=2,owner=0,enabled=True,
             title=f'Test - {self.root.as_posix()} - 预算管理 - 广联达预算计价')
-        self.row=['1-52','定','测试装车','m3','32','0','32','6','192','','0','','']
-        self.table=dict(headers='编码 类别 名称 单位 工程量表达式 含量 工程量 单价 合价 全费合价 单位指标 汇总类别 备注'.split(),
+        self.row=['1-52','标','测试装车','通用','m3','32','32','6','192','0','0','市政工程','','false','']
+        self.table=dict(headers='编码 类别 名称 专业 单位 工程量表达式 工程量 单价 合价 综合单价 综合合价 取费专业 汇总类别 弃土渣土运输和消纳子目 备注'.split(),
                         complete=True,rows=[dict(row_path_session_only='/0/1/0',values=self.row)])
         self.tree=dict(complete=True,rows=[dict(current=True,path=['测试项目','道路'])])
         self.capture=dict(tables=[self.table],navigation_inventory=dict(trees=[self.tree]),pid=5,created_filetime=7)
@@ -70,6 +70,16 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             checked_budget(self.capture,'道路')
 
+    def test_read_only_budget_blocked_before_binding(self):
+        from gccp_foundation.application.native_bootstrap import bind_open
+        original = self.path.stat().st_mode
+        self.addCleanup(self.path.chmod, original)
+        self.path.chmod(0o444)
+        with self.assertRaises(Rejected) as exc:
+            bind_open(self.root/'state', self.root/'runtime', self.path, file_sha256(self.path), budget_unit='道路')
+        self.assertEqual(exc.exception.code, 'BUDGET_FILE_READ_ONLY')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
     def test_stage(self):
         ctx=SimpleNamespace(pid=5,created_filetime=7)
         meta=dict(budget_unit='道路',budget_source_sha256=file_sha256(self.path),workcopy_path=str(self.path),
@@ -88,12 +98,13 @@ class BudgetTests(unittest.TestCase):
                 verify_budget_stage(meta,ctx,self.root,self.capture,saving=True)
 
     def test_natural_quantity(self):
-        check_budget_quantity(self.row,dict(value='33'))
-        for i,val in [(1,'换'),(3,'100m2'),(4,'16+16'),(6,'3.2')]:
+        req=dict(value='33',expected='32',quota_code='1-52',quota_name='测试装车',quota_unit='m3',quota_note='')
+        check_budget_quantity(self.row,req)
+        for i,val in [(1,'换'),(4,'100m2'),(5,'16+16'),(6,'3.2'),(14,'变化'),(0,'1-53'),(2,'新名称')]:
             bad=self.row.copy()
             bad[i]=val
             with self.assertRaises(Rejected):
-                check_budget_quantity(bad,dict(value='33'))
+                check_budget_quantity(bad,req)
 
     def test_cli_preflight_does_not_bind(self):
         args=['bind','--state',str(self.root/'state'),'--runtime-root',str(self.root/'runtime'),
