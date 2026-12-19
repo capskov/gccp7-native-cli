@@ -22,7 +22,8 @@ class BudgetTests(unittest.TestCase):
     def setUp(self):
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root=Path(tmp.name)
+        # Windows runners can expose TEMP through an 8.3 alias.
+        self.root=Path(tmp.name).resolve(strict=True)
         self.path=self.root/'Test.GBQ7'
         self.make()
         self.window=dict(pid=5,hwnd=2,owner=0,enabled=True,
