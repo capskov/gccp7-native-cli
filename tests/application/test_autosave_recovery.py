@@ -30,7 +30,7 @@ class RecoveryTests(TestCase):
         self.assertTrue(result['recovered_binding_only'])
         self.assertEqual(result['replayed_commands'],0)
         self.assertEqual(result['save_dispatches'],0)
-        bind.assert_called_once_with(self.state,self.root,self.path,hashlib.sha256(b'new').hexdigest(),
+        bind.assert_called_once_with(self.state,self.root,self.path.resolve(strict=True),hashlib.sha256(b'new').hexdigest(),
                                      refresh_from_inspector=self.root/'inspector.json',expected_project_id='proj')
 
     @patch('gccp_foundation.application.native_bootstrap.bind_open')
