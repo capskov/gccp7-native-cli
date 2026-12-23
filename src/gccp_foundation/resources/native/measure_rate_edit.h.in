@@ -1,0 +1,94 @@
+#include <QSet>
+#include <QTreeView>
+static QModelIndex measurePath(QAbstractItemModel *model,const QString &path){
+    QModelIndex index;
+    for(const auto &part:path.split('/',QString::SkipEmptyParts)){
+        bool ok=false;auto r=part.toInt(&ok);
+        if(!ok||r<0||r>=model->rowCount(index))return QModelIndex();
+        index=model->index(r,0,index);
+    }
+    return index;
+}
+static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &error){
+    const auto op=req["operation"].toString();
+    if(op=="inspect")return true;
+    if((op!="measure.check"&&op!="measure.rate")||QApplication::activeModalWidget()||QApplication::activePopupWidget()){
+        error="measure_view_not_ready";return false;
+    }
+    const auto target=req["expected_target"].toObject();
+    auto module=GetModuleHandleW(L"GLDTableView.dll");
+    auto getter=module?reinterpret_cast<QAbstractItemModel* (__fastcall *)(const void*)>(
+        GetProcAddress(module,"?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ")):nullptr;
+    if(!getter){error="measure_model_unavailable";return false;}
+    const auto headers=target["headers"].toArray();
+    QSet<QAbstractItemModel*> models;
+    if(headers.size()!=16||headers.at(4).toString()!="计算基数/指标单价"||headers.at(5).toString()!="费率(%)"){
+        error="measure_schema_not_verified";return false;
+    }
+    for(auto widget:QApplication::allWidgets()){
+        if(!widget->isVisible()||!widget->inherits("GTPGSPTableView"))continue;
+        auto v=widget->qt_metacast("GlodonAbstractItemView");auto model=v?getter(v):nullptr;
+        if(!model||model->thread()!=qApp->thread()||model->columnCount()!=16)continue;
+        bool equal=true;for(int i=0;i<16;++i)equal=equal&&model->headerData(i,Qt::Horizontal).toString()==headers.at(i).toString();
+        if(equal)models.insert(model);
+    }
+    if(models.size()!=1){error="measure_model_ambiguous";return false;}auto model=*models.constBegin();
+    const auto expected=target["rows"].toArray();
+    if(expected.isEmpty()||expected.size()>500){error="measure_snapshot_invalid";return false;}
+    QSet<QString> paths;QMap<QString,int> counts;
+    for(const auto &e:expected){
+        auto obj=e.toObject();auto path=obj["path"].toString();auto values=obj["values"].toArray();
+        if(path.isEmpty()||paths.contains(path)||values.size()!=16){error="measure_rows_malformed";return false;}
+        auto index=measurePath(model,path);
+        if(!index.isValid()){error="measure_path_changed";return false;}
+        for(int c=0;c<16;++c)
+            if(index.sibling(index.row(),c).data(Qt::DisplayRole).toString()!=values.at(c).toString()){
+                error="measure_snapshot_changed";return false;
+            }
+        paths.insert(path);++counts[path.left(path.lastIndexOf('/'))];
+    }
+    if(model->rowCount()!=counts.value("")){error="measure_root_count_changed";return false;}
+    for(const auto &path:paths)if(model->rowCount(measurePath(model,path))!=counts.value(path)){
+        error="measure_child_count_changed";return false;
+    }
+    int selected=0;const auto unit=target["unit"].toArray();
+    for(auto widget:QApplication::allWidgets()){
+        auto tree=qobject_cast<QTreeView*>(widget);
+        if(!tree||!tree->isVisible()||!tree->model()||tree->model()->thread()!=qApp->thread())continue;
+        auto index=tree->currentIndex();int level=unit.size();
+        while(index.isValid()&&level>0&&index.data().toString()==unit.at(level-1).toString()){
+            auto parent=index.parent();int n=tree->model()->rowCount(parent),matches=0;
+            if(n>500)break;
+            for(int i=0;i<n;++i)if(tree->model()->index(i,0,parent).data().toString()==index.data().toString())++matches;
+            if(matches!=1)break;
+            --level;index=parent;
+        }
+        if(level==0&&!index.isValid())++selected;
+    }
+    if(unit.size()<2||unit.size()>12||selected!=1){error="measure_unit_changed";return false;}
+    const auto row=measurePath(model,target["path"].toString());
+    if(!row.isValid()||model->rowCount(row)!=0||
+       row.sibling(row.row(),2).data().toString()!=target["name"].toString()||
+       row.sibling(row.row(),4).data().toString()!=target["formula"].toString()||
+       row.sibling(row.row(),3).data().toString()!="项"||row.sibling(row.row(),6).data().toString()!="1"){
+        error="measure_target_not_verified_leaf";return false;
+    }
+    const auto names=QStringList{"安全生产费","文明施工费","环境保护费","临时设施费","施工垃圾场外运输和消纳费","冬雨季施工增加费","工程水电费"};
+    const auto name=target["name"].toString(); const auto formula=target["formula"].toString();
+    if(!names.contains(name) || ((name=="冬雨季施工增加费"||name=="工程水电费")?
+          formula!="RGF+JXF+JSCS_RGF+JSCS_JXF":formula!="RGF+JXF")){error="measure_scope_unsupported";return false;}
+    auto cell=row.sibling(row.row(),5);
+    bool ok=false;const auto value=target["value"].toString(); auto rate=value.toDouble(&ok);
+    if(!ok||rate<0||rate>100||cell.data().toString()!=target["expected"].toString()||
+       !(cell.flags()&Qt::ItemIsEditable)||!(cell.flags()&Qt::ItemIsEnabled)){
+        error="measure_rate_not_editable";return false;
+    }
+    out["editable"]=true;out["rate_before"]=cell.data(Qt::EditRole).toString();
+    if(op=="measure.check")return true;
+    static bool dispatched=false;
+    if(dispatched||!prepareStage(req,"01-before-measure-rate",error))return false;
+    dispatched=true;out["business_dispatches"]=1;
+    const bool accepted=model->setData(cell,value,Qt::EditRole);
+    out["setter_accepted"]=accepted;out["rate_after"]=cell.data(Qt::EditRole).toString();
+    if(!accepted){error="measure_setter_rejected";return false;}return true;
+}

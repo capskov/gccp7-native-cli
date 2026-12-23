@@ -12,6 +12,10 @@ If Windows shell output garbles Chinese, read the exact Markdown file with Power
 and interpret the JSON escapes. Keep the pipeline output directly; do not use `[Console]` methods, recursive search, or `rg`.
 For example, do this for this SKILL.md first if its headings are unreadable.
 
+## 新机器先查兼容性
+
+已装 CLI 用 `gccp compatibility`，未安装用发行包内的 `check-compatibility.ps1`。如果返回 `unsupported_or_incomplete` 或 `components_missing`，不要尝试现场绑定或写入；可以继续使用离线命令，并请用户检查和分享脱敏兼容报告。
+
 ## 先分清预算与概算
 
 统一用正式包的 `gccp`，先用 `gccp --version` 核对版本。GPB6/GPB7 走概算；GBQ7 仅走北京 BJ2021 预算兼容流程，先读 `docs/bj2021-budget-pilot.md`，不从旧实验目录启动，不套用概算的批量写入或调价。
@@ -20,9 +24,11 @@ For example, do this for this SKILL.md first if its headings are unreadable.
 
 - 确认授权的工程、单位工程、预算书、目标分部和当前行。未要求业务写入时保持只读；实机验证只使用授权测试工程。首次执行先核对 `gccp --version`、`gccp doctor` 和实际命令帮助；安装路径优先查同级 `references/local-installation.md`（如有）。不同版本或不明确的能力不猜。
 - 写入沿用绑定身份、运行目录和账本，每个动作保留原命令号及前后读回。对象不唯一、现场不符或结果未知时停止当前写入，按诊断核对；不绕过保护、不重发。保存与写入分开，以实际回执为准。
-- 填量、改含量、改价是不同字段。填量前查数量规则；不能把定额显示量当作自然量传入。工程修改只走现有原生 CLI。界面只观察。缺少写入或保存能力时指出具体缺口，保留现场，不另写程序或转用界面。
+- 填量、改含量、改价是不同字段。填量前查数量规则；不能把定额显示量当作自然量传入。在用户明确限定使用 CLI 的任务中，工程修改只走已验证原生 CLI，缺少写入或保存能力时指出具体缺口并保留现场。独立兼容研究、研发探索或用户允许其他手段的工作，不强制使用 CLI，可采用合法且已授权的其他工具。不得把未核验的试验宣称为生产写入。
 
 ## 先选操作范围
+
+- 已有完整外部对接 JSON：先用 handoff-preflight 一次性列出候选批次、精度/补充/费率阻塞。候选批查可显式 --allow-partial 保留已核验组，未核验组不得写入。详见 docs/field-readiness.md。默认含量精度不变。源值高于四位时先 --native-content-round4 --check-only 查看原值、有效值与量价差，经接受后才写；高精度探索入口仅测试版。E/F/G/H 费率及零价补项后的三类直接费用分摊已通过原厂保存重开验收，参照 docs/field-readiness.md。
 
 - 有未决命令先用 `command-status` 查原账本，按 `docs/diagnostics.md` 核对。缺少证据时停止写入，不用新命令号重试。
 - 整份编审先用 `docs/estimate-check.md` 联查预算、取费和人材机。连续读现场见 `docs/read-session.md`。在同一快照上用 `estimate-report --template-review` 认清已有价源，再按 `docs/template-plan.md` 用 `template-plan` 统一规划。先检查 skipped、guidance 和覆盖范围。只有已复核的首批可转入执行。重套对比不授权清旧行。

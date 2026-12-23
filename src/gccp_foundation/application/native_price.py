@@ -151,8 +151,24 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
         return sorted(tuple(row[:5] + row[6:7] + row[8:]) for row in snapshot.values() if is_derived(row))
 
     if not staged:
-        if derived_rows(before) != derived_rows(after):
-            raise ValueError('Percentage-based resource identities changed')
+        old, new = derived_rows(before), derived_rows(after)
+        if old != new:
+            # A zero basis is hidden until its first price is entered. Only accept
+            # a single known BJ2025 fee on a previously unpriced, unique basis.
+            added = [r for r in after.values() if is_derived(r) and tuple(r[:5]+r[6:7]+r[8:]) not in old]
+            if len(changes)!=1 or len(added)!=1 or len(new)!=len(old)+1 or not all(r in new for r in old):
+                raise ValueError('Percentage-based resource identities changed')
+            fee, = added
+            bases = {('34000011','材','其他材料费','占材料费','元'):('材',Decimal('0.015')),
+                     ('99460004','机','其他机具费','占人工费','元'):('人',Decimal('0.02'))}
+            kind, ratio = bases.get(tuple(fee[:5]),(None,None))
+            key, = changes
+            if (not kind or key not in before or key not in after or before[key][1]!=kind
+                    or any(Decimal(r[6]) for r in before.values() if r[1]==kind and not is_derived(r))
+                    or fee[8:]!=['','false','true','','','','','','','']
+                    or Decimal(fee[5])<=0 or abs(Decimal(fee[5])-Decimal(after[key][7])*ratio)>Decimal('0.0003')
+                    or Decimal(fee[7])!=Decimal(fee[5]).quantize(Decimal('.01'),rounding='ROUND_HALF_UP')):
+                raise ValueError('Unexpected initial percentage-based resource')
         before = {identity: row for identity, row in before.items() if not is_derived(row)}
         after = {identity: row for identity, row in after.items() if not is_derived(row)}
     observed = {}
@@ -220,8 +236,26 @@ def approved_quote_value(item, offer, basis, *, native_direct=False):
     return (rate * mass / 1000).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
+def check_history_trial(item, path):
+    """Use the unchanged GPB7 rate for a test. Never invent a tax-inclusive price."""
+    offer = item.get('quote') or {}
+    category = {1:'人',2:'材',3:'机',5:'主材'}.get(offer.get('category'))
+    key = [offer.get('code'),category,offer.get('material'),offer.get('specification'),offer.get('unit')]
+    if (not path or not category or item['target']!=key or 'expected_current' in item or 'unit_conversion' in item
+            or item.get('tax_basis')!='historical_trial' or item['price']!=offer.get('ex_tax')
+            or offer.get('quote_month')!='' or offer.get('incl_tax') is not None
+            or not re.fullmatch(r'历史工程 · .+\.[Gg][Pp][Bb]7',offer.get('source',''))
+            or not re.fullmatch('[a-f0-9]{64}',offer.get('reference',''))
+            or item['source']!=offer['source']+'（暂用原单价，税口径待核）'
+            or not item.get('reviewed_quantity') or path.stat().st_size>128<<20):
+        raise Rejected('TRIAL_HISTORY_INVALID','Exact historical test price, resource and source required')
+    history=json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(history,list) or history.count(offer)!=1:
+        raise Rejected('TRIAL_HISTORY_INVALID','Expected exactly one matching original history record')
+
+
 def price_command(state, runtime_root, project_id, *, operation, command_id=None, items=(), check_only=False,
-                  assistant_root=None, native_direct=False):
+                  assistant_root=None, native_direct=False, trial_history=None):
     if operation not in ('apply', 'controls', '人材机汇总', '预算书'):
         raise Rejected('PRICE_OPERATION_INVALID', 'Unknown price operation')
     reviewed = [reviewed_price(item) for item in items]
@@ -234,7 +268,13 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
             raise Rejected('PRICE_BATCH_INVALID', 'Provide 1 to 12 distinct reviewed resource rows')
         if not check_only and len(reviewed) > 8:
             raise Rejected('PRICE_BATCH_INVALID', 'Provide up to eight rows')
-        if not check_only:
+        if trial_history is not None:
+            if not native_direct or len(items)!=1 or check_only=='select':
+                raise Rejected('TRIAL_HISTORY_INVALID','Direct trial requires one zero-price row')
+            check_history_trial(items[0],trial_history)
+        elif any(item.get('tax_basis')=='historical_trial' for item in items):
+            raise Rejected('TRIAL_HISTORY_INVALID','Historical trial requires an explicit source library')
+        elif not check_only:
             for item in items:
                 basis = item.get('tax_basis', 'ex_tax')
                 try:
@@ -297,6 +337,8 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                 if len(candidates) != 1:
                     raise Rejected('PRICE_TARGET_CHANGED', 'The reviewed resource must resolve to one row')
                 identity, row = candidates[0]
+                if 'reviewed_quantity' in item and item['reviewed_quantity']!=row[5]:
+                    raise Rejected('PRICE_TARGET_CHANGED','Reviewed resource quantity changed')
                 if Decimal(row[5]) <= 0 or row[9] != 'false':
                     raise Rejected('PRICE_TARGET_CHANGED', 'Exact target must still have positive usage and an unlocked price')
                 target = dict(row=row, price=price, source=source, replace='expected_current' in item)

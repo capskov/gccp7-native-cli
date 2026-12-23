@@ -1,5 +1,9 @@
 # 只读诊断和命令恢复
 
+0.5.2.dev1 在初始只读检查结束后遇到副本被替换时，先核对 command-status 和完整预算。command-reconcile 加原 --runtime、--request、--state 和独立 --inspector 可验证是否只有一次检查、无任务或派发、前后模型与整表一致。仅 native_inspection_file_replaced_no_dispatch 表示该次检查已核销。原编号不可重发，另需核实磁盘副本并按下文刷新绑定。
+
+0.5.2 对 insert_once_or_selection_guard 单独核查。用原 command-status、原状态库、原 --runtime、--request 和独立 --inspector 运行 command-reconcile。仅在原生记录明确拒绝排队、所有观察记录无写入、意图已过期、当前完整预算仍等于原账本的预检时返回 native_insert_guard_no_dispatch。原命令永久关闭。缺一项仍须保留现场，不可重发。
+
 遇到 [批量改量](quantity-batch.md) 中断时，先查父命令的 `result.verified`、`result.active_command_id` 和 `child_phases`。父命令保留中断时记录，后续以各子命令实时状态为准。原子命令处于 `armed_unknown` 时只核对这一行，不能重复派发整批或该行。核对完成后重新读取当前预算，仅将仍未处理且再次审核的行纳入新批次。
 
 多单位读取遇到 `READ_UNIT_BATCH_INVALID` 或 `READ_UNIT_PATH_INVALID` 时，检查路径数量、重复项、层级和空名称。原生导航失败时看 `READ_UNIT_OBSERVATION_FAILED` 的序号和运行目录。中断不保证回到原选区，需重新核对当前单位。
@@ -21,6 +25,8 @@
 如果已打开的工程仍在原进程，而 GPB7 在磁盘被替换，可用原账本和观察器调用 `gccp bind --refresh-from-inspector <原观察器> --expected-sha256 <当前文件指纹>`，同时传入常规绑定参数。命令校验文件 CRC、原进程和窗口、最新业务回执以及当前完整预算树。预算有变、存在未决动作或有待确认的保存时会停止。刷新只更新绑定并生成观察器。
 
 广联达自动保存可能替换磁盘文件。遇到 `WORKCOPY_FILE_REPLACED` 时，先用原命令号查 `command-status`。已有派发的操作按原回执核对，结果不明时保留原命令和账本。当前单位工程与最后一次核对的预算不同时，可用 `unit-select --reviewed-file-sha256 <当前文件指纹>` 恢复视图，再刷新绑定。这个参数只授权切换视图，仍需完成绑定刷新后才继续写入。
+
+0.5.2 增加 recover-autosave，提供原 state、runtime-root、project-id 和原 inspector 即可按原绑定取得当前路径及摘要，复用 CRC、原会话、无未决和完整预算不变验证。不会自动重发旧命令或触发保存；未核销、身份不符或费量变化继续阻断。首次绑定且尚未发生业务操作时，使用首个完整零派发预算基线。
 
 ### 区分原路径自动保存与另存为
 

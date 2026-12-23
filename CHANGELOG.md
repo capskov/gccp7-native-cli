@@ -1,5 +1,27 @@
 # 变更记录
 
+## 0.5.2
+
+### 已验证的原厂操作 / Verified native operations
+
+- 支持完整单位工程路径定位；在已验证的三级分部中插入同级分部、重命名、保存并重新打开，核对非目标预算不变。任意更深的层级、子分部和新锚点仍有测试门槛。
+- 新增 fee-rate-edit：限定原厂费用汇总 E/F/G/H，逐项核验完整单位、费率、公式和计算金额。原厂取费设置同步、保存和重新打开通过。
+- 新增零价补项后的三类费用分摊：material-edit --field quota-price --price-components，核对原厂实际生成的人工、材料、机械资源、单价和合价，不能只验证总价。未决命令可用 supplement-price-verify 只读核销，不重复派发。
+- 新增七种既有措施费率及四项安全政策最低费率，分别使用 measure-rate-edit / fee-policy-edit。原厂计算、政策值、保存重开均有验证，但命令保留测试文件 SHA 门槛。实际费率与安全政策最低口径是不同字段；不会自动新增缺失行。
+- Exact unit hierarchy, verified sibling section insertion, E/F/G/H fee rates, and zero-price supplement cost allocation have passed native save/reopen checks. Seven existing measure-rate fields and four safety-policy minimums remain hash-gated trials.
+
+### 精度与效率 / Precision and workflow
+
+- 实测原厂直接含量编辑可能在计算前舍至四位。新增显式 --native-content-round4：保留来源值、拟审值、量价差和实际回读；默认拒绝高于既有精度的自动舍入。原厂中点规则和其他高精度表达式尚未完整验证。
+- handoff-preflight 只读外部工作稿及可选源摘要，按明确单位和层级输出候选及待核项目。quota-candidates --allow-partial 保留已经完整验证的搜索组，未验证组明确区分。
+- 原生插入前稳定候选与明确零派发拒绝核销；兼容预检、自动保存替换的保守只读核验恢复、历史试价和费用比例保护。自动保存恢复仍需匹配原账本、工作文件、原进程、完整预算及无未决命令。
+- Reuse verified read-only sessions and bound material observations before opening unnecessary detail views; fully validate resource identity, quantities and prices when needed. Arbitrary GSPRecord access and full-format independent file writing are not supported.
+
+### 发布边界 / Scope
+
+- 包含授权环境约束与可追踪读回，不替代专业计价审核。实机验证仅限匹配的 Windows GCCP7 版本和已验证操作。试验功能使用明确命名的测试文件和 SHA256，不将未验证状态视为成功。
+- 当前源码343项应用回归、2项顶层回归及65个命令帮助通过。发布构建以 GitHub Actions 实际状态为准。没有私有项目、原始现场文件、日志、授权凭据或厂商程序随本次源代码提交。详见 [本版验收边界](docs/field-readiness.md)。
+
 ## 0.5.1
 
 - 将北京 BJ2021 GBQ7 预算兼容移植到 0.5.0 基线，保留原概算联查、分批改量与补套流程。

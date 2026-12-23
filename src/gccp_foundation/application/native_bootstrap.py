@@ -145,7 +145,8 @@ def refresh_open_identity(store, manager, row, workcopy, sha256, inspector, *,
 
 
 def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=None, refresh_from_inspector=None,
-              accept_price_updates=False, price_summary=False, reviewed_budget_sha256=None):
+              accept_price_updates=False, price_summary=False, reviewed_budget_sha256=None,
+              expected_project_id=None):
     if reviewed_budget_sha256 is not None and (refresh_from_inspector is None or accept_price_updates
             or not re.fullmatch(r'[0-9a-fA-F]{64}', reviewed_budget_sha256)):
         raise Rejected('REVIEWED_BUDGET_INVALID', 'Use --reviewed-budget-sha256 with --refresh-from-inspector alone')
@@ -180,6 +181,10 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=Non
                       if Path(json.loads(p['metadata']).get('workcopy_path', '')).resolve() == workcopy]
         if len(registered) > 1:
             raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Conflicting project registrations')
+        if expected_project_id is not None and (
+                len(registered)!=1 or registered[0]['project_id']!=expected_project_id
+                or refresh_from_inspector is None or accept_price_updates or reviewed_budget_sha256):
+            raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Recovery requires the original unchanged binding')
         if review is not None and registered:
             raise Rejected('BUDGET_ALREADY_REGISTERED','Use the original session and receipt, not a new baseline')
         if refresh_from_inspector is not None and not registered:
@@ -242,6 +247,8 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=Non
                                 budget_source_sha256=expected_sha256)
                 manager._metadata(project_id,metadata)
                 result.update(budget_unit=budget_unit,scope='GBQ7 single quantity pilot')
+            if not price_summary and review is None:
+                record_initial_budget_baseline(store, manager, ctx, metadata, capture, expected_sha256)
             if price_summary:
                 result['summary_rows'] = summary_rows
             if changed_price_rows is not None:
@@ -249,3 +256,52 @@ def bind_open(state, runtime_root, workcopy, expected_sha256, *, budget_unit=Non
             return result
     finally:
         store.close()
+
+def record_initial_budget_baseline(store, manager, ctx, metadata, capture, sha256):
+    """Pin only the first complete zero-business capture of this bound session."""
+    old=metadata.get('initial_bound_budget')
+    if (old and old.get('session_id')==ctx.session_id):
+        return False
+    if (capture.get('status')!='observed' or capture.get('business_dispatches')!=0
+            or capture.get('callback_on_app_thread') is not True or not capture.get('tables')
+            or not all(t.get('complete') is True for t in capture['tables'])
+            or capture.get('pid')!=ctx.pid or capture.get('created_filetime')!=ctx.created_filetime):
+        return False
+    table(capture,'工程量表达式')
+    artifact=store.put_evidence(ctx.project_id,ctx.session_id,'native_initial_bound_budget',
+                                dict(capture=capture,disk_sha256=sha256))
+    metadata['initial_bound_budget']=dict(session_id=ctx.session_id,artifact_id=artifact)
+    manager._metadata(ctx.project_id,metadata)
+    return True
+
+
+def recover_autosave(state, runtime_root, project_id, inspector):
+    """Recover an already-bound atomic save with unchanged verified budget, without dispatch/replay."""
+    from gccp_foundation.execution.session import file_identity
+    from contextlib import closing
+    with closing(Ledger(state)) as store:
+        initialize_commands(store)
+        row=store.db.execute('SELECT * FROM projects WHERE project_id=?',(project_id,)).fetchone()
+        if row is None:
+            raise Rejected('PROJECT_NOT_BOUND','Use the original bound project')
+        meta=json.loads(row['metadata'])
+        if (meta.get('dirty') or not meta.get('session') or not meta.get('owned_workcopy')
+                or not meta.get('keep_open') or meta.get('provenance')!='explicit_user_selected_open_workcopy'
+                or store.load_pending(project_id) or NativeSaveAttempts(store).active(project_id)
+                or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'",
+                                    (project_id,)).fetchone()):
+            raise Rejected('PROJECT_NEEDS_RECONCILIATION','Reconcile the original command, not an automatic retry')
+        path=Path(meta['workcopy_path']).resolve(strict=True)
+        if path.suffix.lower()!='.gpb7':
+            raise Rejected('RECOVERY_SCOPE','Only an existing bound GPB7 is supported')
+        if file_identity(path)==row['file_id']:
+            raise Rejected('RECOVERY_NOT_REPLACED','File identity has not changed; use the existing binding')
+        sha256=file_sha256(path)
+    # Existing bind proof re-checks path, original project ID, process and window,
+    # archive CRC, latest unchanged budget and disk stability while locking old identity.
+    result=bind_open(state,runtime_root,path,sha256,refresh_from_inspector=inspector,
+                     expected_project_id=project_id)
+    if result['project_id']!=project_id or result['business_dispatches']!=0:
+        raise Rejected('PROJECT_IDENTITY_MISMATCH','Unexpected recovery result')
+    return dict(**result, reviewed_file_sha256=sha256, recovered_binding_only=True,
+                save_dispatches=0, replayed_commands=0)

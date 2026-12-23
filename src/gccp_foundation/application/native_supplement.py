@@ -97,7 +97,9 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
         raise Rejected('SUPPLEMENT_NAME_INVALID', 'Provide one nonempty supplemental item name')
     request['quantity'] = normalize_quantity(request['quantity'])
     if 'fee_components' in request:
-        raise Rejected('SUPPLEMENT_COMPONENTS_DISABLED', 'Native component persistence is not accepted in this release')
+        if not check_only and not request.get('trial_components_sha256'):
+            raise Rejected('SUPPLEMENT_COMPONENTS_DISABLED', 'Component persistence remains disabled; use --check-only to observe the form or an explicit reviewed test copy')
+        request['fee_components']=reviewed_components(request['fee_components'])
     project_id = request['project_id']
     signature = digest(request)
     config, observer = runtime_config(inspector)
@@ -123,6 +125,9 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
             if (meta.get('dirty') or store.load_pending(project_id) or NativeSaveAttempts(store).active(project_id)
                     or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'", (project_id,)).fetchone()):
                 raise Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve existing intent before supplementing')
+            if request.get('trial_components_sha256'):
+                from .native_material_edit import verify_content_trial
+                verify_content_trial({'trial_content_sha256':request['trial_components_sha256']},meta['workcopy_path'])
             observed = subprocess.run([sys.executable, '-X', 'utf8', str(observer), '--inspect'], capture_output=True,
                                       text=True, encoding='utf-8', timeout=50, check=True)
             snapshot = json.loads(observed.stdout)
@@ -177,12 +182,15 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
                 checked = bridge.call('supplement.check', timeout=25, expected_target=current['values'])
                 after = bridge.call('inspect', timeout=25)
                 if (not checked['supplement_fields_checked'] or checked['business_dispatches']
+                        or checked.get('direct_cost_components')!=components
+                        or checked.get('direct_price')!=constants['kDirectPrice']
                         or after['supplement_dialogs'] or after['other_modals']
                         or table(after, '工程量表达式')['rows'] != budget['rows']):
                     raise Rejected('SUPPLEMENT_CHECK_MISMATCH', 'Review the original form check and current budget')
                 return dict(status='native_supplement_form_checked', command_id=command, runtime=str(directory),
                             opened_by_cli=opened, ipc_records=bridge.records, business_dispatches=0, save_dispatches=0,
-                            fee_components=components, direct_price=constants['kDirectPrice'])
+                            fee_components=components, direct_price=constants['kDirectPrice'],
+                            component_persistence_verified=False)
             intent = 'intent.'+uuid.uuid4().hex
             evidence = store.put_evidence(project_id, ctx.session_id, 'native_supplement_preflight',
                                           dict(request=request, capture=before, intent_id=intent))
@@ -198,10 +206,14 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
                 if after['supplement_dialogs'] or after['other_modals'] or dispatched['business_dispatches'] != 1:
                     raise ValueError('Supplement confirmation requires a closed form and one native dispatch')
                 target = verify_supplement(budget, table(after, '工程量表达式'), request, parent)
+                if 'fee_components' in request:
+                    verify_component_resources(after,request)
                 proof = store.put_evidence(project_id, ctx.session_id, 'native_supplement_readback',
                                            dict(capture=after, dispatch=dispatched, preflight_evidence_id=evidence))
                 result.update(status='native_supplement_readback_verified_not_saved', quota=target, evidence_id=proof,
                               fee_components=components, direct_price=constants['kDirectPrice'])
+                if 'fee_components' in request:
+                    result['component_persistence_verified']=True
                 save_result(store, result, 'readback_verified')
                 return result
             except (InvalidOperation, ValueError, OSError, RuntimeError) as exc:
@@ -263,3 +275,35 @@ def verify_supplement(before, after, request, parent):
     if normalized(before) != normalized(after, row):
         raise ValueError('Unrelated budget data changed during supplementation')
     return values
+
+
+def verify_component_resources(capture,request):
+    """Require the live inserted owner and each original category's cent total.
+    An equal aggregate alone is never evidence of correct fee allocation.
+    """
+    budget=table(capture,'工程量表达式')
+    current=budget.get('current',{})
+    if not current.get('verified') or current.get('values',[None])[0]!=request['code']:
+        raise ValueError('Inserted supplement not current; component persistence unverified')
+    resources=table(capture,'单位')
+    if resources.get('headers')!=['编码','类别','名称','规格及型号','单位','损耗率','含量','数量','市场价','合价','锁定数量','是否计价','原始含量']:
+        raise ValueError('Original component table not identified')
+    kinds={'人':'labor','材':'material','机':'machine'}
+    actual={key:Decimal(0) for key in kinds.values()}
+    counts={key:0 for key in actual}
+    components=request['fee_components']
+    quantity=Decimal(request['quantity'])
+    for rr in resources['rows']:
+        v=rr['values']
+        if len(v)!=13 or v[1] not in kinds or v[10]!='false' or v[11]!='true':
+            raise ValueError('Unrecognized supplemental resource category')
+        key=kinds[v[1]];counts[key]+=1
+        if (Decimal(v[6])!=1 or Decimal(v[7].replace(',',''))!=quantity
+                or Decimal(v[8].replace(',',''))!=Decimal(components[key])):
+            raise ValueError('Native component quantity or unit price differs: '+key)
+        actual[key]+=Decimal(v[9].replace(',',''))
+    expected={key:(Decimal(value)*quantity).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+              for key,value in components.items()}
+    if actual!=expected or any(counts[k]!=1 if Decimal(components[k])>0 else counts[k]>1 for k in counts):
+        raise ValueError('Original supplemental component persistence differs: '+str(actual))
+    return {key:str(value) for key,value in actual.items()}

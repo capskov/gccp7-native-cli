@@ -1,5 +1,9 @@
 # 广联达 GCCP7 原生桥 CLI
 
+**0.5.2**：增加原厂费用汇总费率及补项三类费用分摊、精确层级导航与同父三级分部插入、外部工作稿预检、候选批查局部成功保留、自动保存替换核验及显式四位含量方案。措施实际费率和安全政策费率的新增命令保留授权测试文件门槛；未确认的能力不作生产写入。详见[本版适用范围和验收边界](docs/field-readiness.md)。
+
+本版原厂实机验证的 E/F/G/H 费率、零价补项后人工/材料/机械费用分摊及同父三级分部支持，均已保存和重新打开核验。
+
 填写工程量先读[工程量输入与回读](docs/quantity-input.md)。操作范围和故障处理见[命令地图](docs/agent-commands.md)。
 
 **面向 AI Agent 的广联达 GCCP7 原生操作底座。** Agent 可以用结构化命令查定额、套入并填写新行的工程量、补项、删除和读回验证。CLI 在 Windows 本机通过版本锁定的 Qt 桥调用 GCCP 自己的业务动作，并记录回执。
@@ -7,8 +11,8 @@
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **正式版 v0.5.1**（Windows x64） · [下载与校验](https://github.com/capskov/gccp7-native-cli/releases/latest) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
-- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.5.1）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
+- **正式版 v0.5.2**（Windows x64） · [下载与校验](https://github.com/capskov/gccp7-native-cli/releases/latest) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.5.2）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
 
 整份概算先看[开工路线与工具选择](docs/estimating/efficiency.md)。用[完整联查](docs/estimate-check.md)判断取费和价源能否沿用，再把目标汇成[分批计划](docs/template-plan.md)。单项已确定时直接查对应命令。
 

@@ -1,6 +1,6 @@
 """Edit one verified existing main material cell and read back the budget."""
 from contextlib import closing
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from pathlib import Path
 import re
@@ -24,6 +24,77 @@ from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
 def main_material_quantity(quota_quantity, content):
     return (Decimal(quota_quantity) * Decimal(content)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+
+
+def normalize_trial_resource_content(value):
+    """Exact decimal input for a high precision experiment; never rounds."""
+    try:
+        q = Decimal(str(value))
+        if not q.is_finite() or q < 0 or q > 1000000 or q.as_tuple().exponent < -8:
+            raise ValueError('unsafe content')
+    except (InvalidOperation, ValueError) as exc:
+        raise Rejected('RESOURCE_PRECISION_TRIAL_INVALID',
+                       'Provide nonnegative content with at most eight decimal places') from exc
+    if q == 0:
+        return '0'
+    text = format(q, 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def native_content_plan(value, quota_quantity, market_price=None):
+    """Explicit four-place planning, not a silent alteration of source data.
+
+    The observed original editor computed using 0.1111 rather than 0.11112.
+    ROUND_HALF_UP is an opt-in reviewed proposal, not proof of all native tie rules.
+    """
+    raw = normalize_trial_resource_content(value)
+    quantity = Decimal(str(quota_quantity))
+    if not quantity.is_finite() or quantity < 0:
+        raise Rejected('RESOURCE_PRECISION_INVALID', 'Require a nonnegative reviewed quota quantity')
+    proposed = Decimal(raw).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+    effective = normalize_quantity(format(proposed,'f'), allow_zero=True)
+    raw_quantity = quantity * Decimal(raw)
+    native_quantity = quantity * proposed
+    result = dict(policy='explicit-reviewed-four-decimal',
+                  requested_content=str(value), normalized_source_content=raw, effective_content=effective,
+                  content_delta=str(proposed-Decimal(raw)), original_resource_quantity=str(raw_quantity),
+                  effective_resource_quantity=str(native_quantity),
+                  resource_quantity_delta=str(native_quantity-raw_quantity),
+                  tie_rule='proposed ROUND_HALF_UP; original tie behavior not established')
+    if market_price is not None:
+        price=Decimal(str(market_price).replace(',',''))
+        if not price.is_finite() or price < 0:
+            raise Rejected('RESOURCE_PRECISION_INVALID', 'Invalid market price')
+        original_amount=(raw_quantity*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+        native_amount=(native_quantity*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+        result.update(reviewed_market_price=str(price), original_amount=str(original_amount),
+                      effective_amount=str(native_amount), amount_delta=str(native_amount-original_amount))
+    return result
+
+
+def exact_decimal_display(value, expected):
+    """Accept formatting differences only, not a differently rounded value."""
+    try:
+        actual = Decimal(value.replace(',', ''))
+        wanted = Decimal(expected)
+        return actual.is_finite() and wanted.is_finite() and actual == wanted
+    except (InvalidOperation, AttributeError, TypeError):
+        return False
+
+
+def verify_content_trial(request, workcopy):
+    """Require an explicitly identified test file; a production workcopy is not a trial."""
+    import hashlib
+    trial = Path(workcopy)
+    expected = request.get('trial_content_sha256', '')
+    if (trial.suffix.lower() != '.gpb7' or not trial.stem.endswith('测试版')
+            or not re.fullmatch(r'[a-f0-9]{64}', expected)):
+        raise Rejected('RESOURCE_PRECISION_TEST_ONLY',
+                       'Use an explicitly named 测试版 GPB7 and its reviewed SHA256')
+    with trial.open('rb') as stream:
+        actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if actual != expected:
+        raise Rejected('RESOURCE_PRECISION_TEST_HASH_MISMATCH', 'The test copy changed; review its current SHA256')
 
 
 def validate_unit_path(path, project_name, expected):
@@ -62,6 +133,8 @@ def confirm_supplement_price(state, runtime_root, command_id):
         result=json.loads(record['result']);project_id=record['project_id']
         with execution_lock(state,project_id):
             proof=store.read_evidence(result['preflight_evidence_id'],project_id);data=proof['data'];request=data['request']
+            if request.get('price_components'):
+                raise Rejected('SUPPLEMENT_COMPONENTS_REVIEW_REQUIRED','Use supplement-price-verify for a component-bearing original write; do not confirm a second time')
             if request['field']!='quota-price' or digest(request)!=record['request_digest']:
                 raise Rejected('PRICE_INTENT_MISMATCH','Original reviewed supplement price required')
             project=store.db.execute('SELECT * FROM projects WHERE project_id=?',(project_id,)).fetchone()
@@ -200,6 +273,13 @@ def edit_material(state, runtime_root, request, *, check_only=False):
         raise Rejected('QUANTITY_FORMULA_DISABLED', 'Pass the reviewed test-copy SHA-256; wildcard unlock is not supported')
     quota_edit = request['field'] in ('quantity', 'quantity-expression')
     quota_price = request['field'] == 'quota-price'
+    if 'price_components' in request:
+        from .native_supplement import reviewed_components
+        if not quota_price or Decimal(request['expected'])!=0:
+            raise Rejected('SUPPLEMENT_COMPONENTS_INVALID','Only a verified zero-price supplemental item can receive this allocation')
+        request['price_components']=reviewed_components(request['price_components'])
+        if sum(map(Decimal,request['price_components'].values()))!=Decimal(request['value']):
+            raise Rejected('SUPPLEMENT_COMPONENTS_INVALID','Allocation must equal the reviewed unit price')
     resource_text_column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'])
     resource_text = resource_text_column is not None
     identity_edit = request['field'] == 'name' or resource_text
@@ -227,7 +307,19 @@ def edit_material(state, runtime_root, request, *, check_only=False):
         reviewed = review_expression(request['value'], request['reviewed_result'], variables=request.get('variables'))
         request['evaluated_quantity'] = reviewed['evaluated_quantity']
     elif quota_edit or quota_price or request['field'] in ('content', 'resource-content'):
-        request['value'] = normalize_quantity(request['value'], allow_zero=not quota_edit)
+        if request.get('native_content_round4'):
+            if ('trial_content_sha256' in request or request['field'] != 'resource-content'
+                    or not request.get('select_quota') or not request.get('quota_name') or not request.get('quota_unit')):
+                raise Rejected('RESOURCE_PRECISION_MODE_INVALID','Explicit native content plan requires exact parent identity; cannot combine experiment and rounding modes')
+            plan = native_content_plan(request['value'], request['quota_quantity'])
+            request['requested_content'] = plan['requested_content']
+            request['value'] = plan['effective_content']
+        elif 'trial_content_sha256' in request:
+            if request['field'] != 'resource-content' or not request.get('select_quota') or not request.get('quota_name') or not request.get('quota_unit'):
+                raise Rejected('RESOURCE_PRECISION_TEST_ONLY', 'High precision trial requires exact parent identity and --resource-content')
+            request['value'] = normalize_trial_resource_content(request['value'])
+        else:
+            request['value'] = normalize_quantity(request['value'], allow_zero=not quota_edit)
     elif not request['value'].strip() or len(request['value']) > 160:
         raise Rejected('MATERIAL_NAME_INVALID', 'Provide a nonempty name of at most 160 characters')
     signature = digest(request)
@@ -263,6 +355,10 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                     trial_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
                 if trial_hash != request['trial_sha256']:
                     raise Rejected('QUANTITY_FORMULA_TEST_HASH_MISMATCH', 'The test copy differs from the reviewed snapshot')
+            if 'trial_content_sha256' in request:
+                verify_content_trial(request, meta['workcopy_path'])
+            if 'trial_price_components_sha256' in request:
+                verify_content_trial({'trial_content_sha256':request['trial_price_components_sha256']},meta['workcopy_path'])
             directory = Path(runtime_root).resolve() / 'material-edit' / uuid.uuid4().hex
             bridge = build_material_bridge(directory, command, meta, profile)
             before = bridge.call('inspect', timeout=25)
@@ -318,6 +414,10 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 quota = budget['current']['values']
                 material = rows(resources)[path]['values']
                 expected_quantity = Decimal(material[7]) if resource_text else Decimal(quota[6]) * Decimal(request['value'])
+                if request.get('native_content_round4'):
+                    plan = native_content_plan(request['requested_content'], quota[6], material[8])
+                    if plan['effective_content'] != request['value']:
+                        raise Rejected('RESOURCE_PRECISION_MODE_INVALID','Reviewed rounding plan changed')
             elif section_edit:
                 if (len(material) != 13 or material[:3] != ['', '部', request['expected']]
                         or request['value'] == request['expected']):
@@ -352,6 +452,17 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                         or material[12] != request['quota_note'] or material[7] != request['expected']):
                     raise Rejected('QUOTA_PRICE_TARGET_MISMATCH', 'Only an exact supplemental item may receive a reviewed unit price')
                 expected_quantity = Decimal(material[6])
+                if 'price_components' in request:
+                    selected=budget.get('current',{})
+                    if not selected.get('verified') or selected.get('row_path_session_only')!=path:
+                        bridge.call('material.focus',expected_target=dict(path=path,quota=material),timeout=25)
+                        focused=bridge.call('inspect',timeout=25)
+                        focused_budget=table(focused,'工程量表达式')
+                        if rows(focused_budget)!=original or not focused_budget.get('current',{}).get('verified') or focused_budget['current']['row_path_session_only']!=path:
+                            raise Rejected('SUPPLEMENT_COMPONENTS_INVALID','The original supplemental owner was not uniquely selected')
+                        before=focused;budget=focused_budget
+                    if table(before,'单位')['rows']:
+                        raise Rejected('SUPPLEMENT_COMPONENTS_INVALID','The zero-price supplementary item already has resource rows')
             elif quota_edit:
                 if is_budget:
                     from .native_bootstrap import budget_rows_sha256, verify_budget_stage
@@ -386,6 +497,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 except (ValueError, ArithmeticError) as exc:
                     raise Rejected('MATERIAL_EXPECTED_UNPRICED', str(exc)) from exc
             target = dict(path=path, material=material, quota=quota, column=column, value=request['value'])
+            if 'price_components' in request:
+                target['price_components']=request['price_components']
             if is_budget:
                 from .native_worker_support import GBQ_HEADERS
                 target['budget_headers'] = GBQ_HEADERS
@@ -406,6 +519,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 result = dict(status='checked', material=material, runtime=str(directory), business_dispatches=0)
                 if concrete_edit:
                     result['conversion'] = checked['conversion']
+                if request.get('native_content_round4'):
+                    result['native_precision_plan'] = plan
                 return result
             intent = 'intent.' + uuid.uuid4().hex
             proof = store.put_evidence(project_id, ctx.session_id, 'native_material_edit_preflight',
@@ -476,8 +591,11 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                         if resource_text:
                             require_unchanged(budget['headers'][7:10], quota[7:10],
                                               current[edited_path]['values'][7:10])
+                value_matches = (exact_decimal_display(actual[column], request['value'])
+                                 if 'trial_content_sha256' in request else
+                                 (actual[column] if text_edit or tree_edit or resource_text else actual[column].replace(',', '')) == request['value'])
                 if (action.get('business_dispatches') != 1 or action.get('setter_accepted') is not True
-                        or (actual[column] if text_edit or tree_edit or resource_text else actual[column].replace(',', '')) != request['value']
+                        or not value_matches
                         or read_quantity != expected_quantity
                         or not identity_matches or (not (tree_edit or resource_edit or quota_price) and actual[7] != material[7])
                         or current.keys() != original.keys()):
@@ -499,6 +617,10 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                         actual_values = actual_values[:6] + actual_values[7:8] + actual_values[9:]
                     if actual_values != previous_values:
                         raise ValueError('Material edit changed an unrelated budget field')
+                if 'price_components' in request:
+                    from .native_supplement import verify_component_resources
+                    component_totals=verify_component_resources(after,dict(code=request['quota_code'],
+                        quantity=request['quota_quantity'],fee_components=request['price_components']))
                 evidence = store.put_evidence(project_id, ctx.session_id, 'native_material_edit_readback',
                                               dict(capture=after, dispatch=action, preflight_evidence_id=proof))
                 status = 'native_quota_quantity_verified_not_saved' if quota_edit else 'native_material_edit_verified_not_saved'
@@ -509,6 +631,17 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 result.update(status=status, evidence_id=evidence, business_dispatches=1,
                               target_path=path, ipc_records=bridge.records)
                 result['quota' if quota_edit else 'material'] = actual
+                if 'price_components' in request:
+                    result['allocation_requested']=request['price_components']
+                    result['component_totals']=component_totals
+                    result['component_persistence_verified_in_live_model']=True
+                if request.get('native_content_round4'):
+                    if Decimal(actual[9].replace(',','')) != Decimal(plan['effective_amount']):
+                        raise ValueError('Native amount differs from the reviewed four-decimal plan')
+                    result['native_precision_plan'] = plan
+                    result['native_precision_plan']['actual_content'] = actual[6]
+                    result['native_precision_plan']['actual_quantity'] = actual[7]
+                    result['native_precision_plan']['actual_amount'] = actual[9]
                 if is_budget:
                     meta['budget_edited_sha256'] = budget_rows_sha256(after)
                     manager._metadata(project_id,meta)
@@ -530,11 +663,40 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 raise Rejected('NEEDS_RECONCILIATION', 'Read back the original material edit before any retry') from exc
 
 
+def verify_unit_selection(selection, snapshot, ctx, unit_name, expected_section, *,
+                          unit_path=None, expected_section_path=None):
+    """Require native path readback and the expected section in the active budget."""
+    from .native_runtime import find_section_path
+    budget = table(snapshot, '工程量表达式')
+    sections = [row['values'][2] for row in budget['rows']
+                if row['depth'] == 1 and row['values'][1] == '部']
+    if (selection.get('tree_name') != unit_name or selection.get('application_selection_changed') is not True
+            or selection.get('business_dispatches') != 0 or snapshot.get('business_dispatches') != 0
+            or str(snapshot['created_filetime']) != str(ctx.created_filetime) or snapshot['pid'] != ctx.pid
+            or (unit_path is not None and selection.get('unit_path_after') != unit_path)):
+        raise Rejected('PROJECT_UNIT_VIEW_NOT_VERIFIED', 'The selected unit path changed or was not uniquely verified')
+    if expected_section_path is not None:
+        if expected_section_path[-1] != expected_section:
+            raise Rejected('PROJECT_UNIT_INVALID', 'Expected section path must end with the exact expected section')
+        find_section_path(budget['rows'], expected_section_path)
+    elif sections.count(expected_section) != 1:
+        raise Rejected('PROJECT_UNIT_VIEW_NOT_VERIFIED', 'The selected budget did not uniquely show its expected section')
+    return sections
+
+
 def select_project_unit(state, runtime_root, project_id, project_name, unit_name, expected_section,
-                        *, reviewed_file_sha256=None):
-    """Select the exact project tree child and verify that its budget is active."""
+                        *, reviewed_file_sha256=None, unit_path=None, expected_section_path=None):
+    """Select a verified project tree path and confirm its active budget without business writes."""
     if not all(name.strip() for name in (project_name, unit_name, expected_section)):
         raise Rejected('PROJECT_UNIT_INVALID', 'Provide the exact project, unit, and one known budget section')
+    if unit_path is not None:
+        validate_unit_path(unit_path, project_name, unit_name)
+    if expected_section_path is not None and (
+            not isinstance(expected_section_path,list) or not 1<=len(expected_section_path)<=11
+            or expected_section_path[-1]!=expected_section
+            or any(not isinstance(v,str) or not v.strip() or len(v)>160 or any(ord(c)<32 for c in v)
+                   for v in expected_section_path)):
+        raise Rejected('PROJECT_UNIT_INVALID', 'Provide the exact nested expected section path')
     if reviewed_file_sha256 is not None:
         if not re.fullmatch(r'[0-9a-fA-F]{64}', reviewed_file_sha256):
             raise Rejected('DISK_DIGEST_INVALID', 'Provide the current reviewed workcopy SHA-256')
@@ -562,21 +724,23 @@ def select_project_unit(state, runtime_root, project_id, project_name, unit_name
             command = 'unit-select-' + uuid.uuid4().hex
             directory = Path(runtime_root).resolve() / 'material-edit' / command
             bridge = build_material_bridge(directory, command, meta, profile)
-            selection = bridge.call('material.select-unit',
-                expected_target=dict(project_name=project_name, unit_name=unit_name), timeout=25)
+            target = dict(project_name=project_name, unit_name=unit_name)
+            if unit_path is not None:
+                target['unit_path'] = unit_path
+            selection = bridge.call('material.select-unit', expected_target=target, timeout=25)
             snapshot = bridge.call('inspect', timeout=25)
-            budget = table(snapshot, '工程量表达式')
-            sections = [row['values'][2] for row in budget['rows']
-                        if row['depth'] == 1 and row['values'][1] == '部']
-            if (selection.get('tree_name') != unit_name or not selection.get('application_selection_changed')
-                    or str(snapshot['created_filetime']) != str(ctx.created_filetime)
-                    or snapshot['pid'] != ctx.pid or sections.count(expected_section) != 1):
-                raise Rejected('PROJECT_UNIT_VIEW_NOT_VERIFIED', 'The selected unit budget did not show its expected section')
+            sections = verify_unit_selection(selection, snapshot, ctx, unit_name, expected_section,
+                                             unit_path=unit_path, expected_section_path=expected_section_path)
             if (reviewed_file_sha256 is not None
                     and manager.inspect_saved_open_identity(ctx, reviewed_file_sha256) != previous):
                 raise Rejected('PROJECT_IDENTITY_MISMATCH', 'The reviewed file changed while selecting the unit view')
-            return dict(status='native_unit_view_verified', unit_name=unit_name, sections=sections,
-                        business_dispatches=0, ipc_records=bridge.records)
+            result = dict(status='native_unit_view_verified', unit_name=unit_name, sections=sections,
+                          business_dispatches=0, ipc_records=bridge.records)
+            if unit_path is not None:
+                result['unit_path_after'] = selection['unit_path_after']
+            if expected_section_path is not None:
+                result['expected_section_path'] = expected_section_path
+            return result
 
 
 def cancel_pending_quantity_edit(state, command_id):
@@ -882,7 +1046,8 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             column = {'resource-name': 2, 'resource-specification': 3}.get(request['field'], 6)
             if column == 6:
                 matches = (actual[:6] == old_resource[:6] and actual[8] == old_resource[8]
-                           and actual[6].replace(',', '') == request['value']
+                           and (exact_decimal_display(actual[6], request['value']) if 'trial_content_sha256' in request
+                                else actual[6].replace(',', '') == request['value'])
                            and Decimal(actual[7].replace(',', '')) ==
                                Decimal(original[owner]['values'][6]) * Decimal(request['value']))
             else:
@@ -924,3 +1089,65 @@ def record_reconciled_material(store, project_id, ctx, result, after, dispatch, 
     result.pop('blocker', None)
     save_result(store, result, 'readback_verified')
     return result
+
+
+def reconcile_component_price(state,command,inspector):
+    """Read back an already dispatched component-bearing supplement price, no native setter."""
+    from .native_supplement import verify_component_resources
+    with closing(Ledger(state)) as store:
+        record=store.db.execute('select * from native_cli_commands where command_id=?',(command,)).fetchone()
+        if not record or record['phase']!='armed_unknown':
+            raise Rejected('PRICE_COMPONENT_TRIAL_REQUIRED','One original unresolved component-price command is required')
+        pid=record['project_id']
+        with execution_lock(store.root,pid):
+            result=json.loads(record['result'])
+            project=store.db.execute('select * from projects where project_id=?',(pid,)).fetchone()
+            preflight=store.read_evidence(result['preflight_evidence_id'],pid)
+            meta=json.loads(project['metadata']);ctx=SessionContext(**meta['session'])
+            request=preflight['data']['request']
+            if (not request.get('price_components') or request['field']!='quota-price'
+                    or preflight['kind']!='native_material_edit_preflight' or digest(request)!=record['request_digest']
+                    or preflight['session_id']!=ctx.session_id):
+                raise Rejected('PRICE_COMPONENT_TRIAL_REQUIRED','The recorded component request differs')
+            manager=SessionManager(store,WindowsDesktop(),RuntimeProfile.load(profile_path(ctx.profile_id)))
+            manager.validate_session(ctx)
+            packets=[json.loads(Path(p).read_text(encoding='utf8')) for p in result['ipc_records']]
+            actions=[p for p in packets if p['operation']=='material.edit']
+            if (len(actions)!=1 or actions[0]['request'].get('outer_intent_id')!=preflight['data']['intent_id']
+                    or not actions[0]['receipt'].get('setter_accepted') or actions[0]['receipt'].get('business_dispatches')!=1):
+                raise Rejected('PRICE_COMPONENT_TRIAL_REQUIRED','Exact one original accepted setter receipt required')
+            config,worker=runtime_config(inspector)
+            if config.get('runtime_kind')!='inspector':
+                raise Rejected('INSPECTOR_REQUIRED','Use the original bound inspector')
+            observed=subprocess.run([sys.executable,'-X','utf8',str(worker),'--inspect'],
+                                    capture_output=True,text=True,encoding='utf-8',timeout=50,check=True)
+            after=json.loads(observed.stdout)
+            if (after.get('pid')!=ctx.pid or after.get('created_filetime')!=ctx.created_filetime
+                    or after.get('business_dispatches')!=0 or not after.get('callback_on_app_thread')):
+                raise Rejected('PRICE_COMPONENT_SESSION_CHANGED','Fresh original zero-write evidence required')
+            before=preflight['data']['capture']
+            old,revised=rows(table(before,'工程量表达式')),rows(table(after,'工程量表达式'))
+            path=request['path']
+            if old.keys()!=revised.keys() or path not in old:
+                raise Rejected('PRICE_COMPONENT_SESSION_CHANGED','Budget topology changed')
+            a,b=old[path]['values'],revised[path]['values']
+            if (a[:7]+a[9:]!=b[:7]+b[9:] or a[1]!='补' or a[0]!=request['quota_code']
+                    or Decimal(a[7])!=Decimal(request['expected']) or Decimal(b[7])!=Decimal(request['value'])
+                    or Decimal(b[8])!=(Decimal(b[6])*Decimal(request['value'])).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)):
+                raise Rejected('PRICE_COMPONENT_MISMATCH','Original supplemental price/quantity differs')
+            for k in old:
+                if k==path:continue
+                a,b=old[k]['values'],revised[k]['values']
+                if path.startswith(k+'/'):a,b=a[:7]+a[10:],b[:7]+b[10:]
+                if a!=b:raise Rejected('PRICE_COMPONENT_MISMATCH','Unrelated budget data changed')
+            totals=verify_component_resources(after,dict(code=request['quota_code'],quantity=request['quota_quantity'],
+                                                          fee_components=request['price_components']))
+            manager.validate_session(ctx)
+            proof=store.put_evidence(pid,ctx.session_id,'native_supplement_component_price_reconciled',
+                 dict(capture=after,original_dispatch=actions[0],preflight_evidence_id=result['preflight_evidence_id']))
+            result.update(status='native_supplement_component_price_verified_not_saved',evidence_id=proof,
+                          component_totals=totals,component_persistence_verified_in_live_model=True,
+                          new_business_dispatches=0,business_dispatches=1)
+            result.pop('error',None)
+            save_result(store,result,'readback_verified')
+            return result

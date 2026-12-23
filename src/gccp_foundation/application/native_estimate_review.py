@@ -53,18 +53,24 @@ def flat(frame, variants):
 
 
 def scope(frame):
-    trees = [tree for tree in frame['navigation_inventory']['trees']
-             if any(len(r['path']) == 3 and r['current'] for r in tree['rows'])]
+    def selected_leaf(tree):
+        paths=[r['path'] for r in tree['rows']]
+        return any(2<=len(r['path'])<=12 and r['current'] and not any(
+            len(path)>len(r['path']) and path[:len(r['path'])]==r['path'] for path in paths)
+            for r in tree['rows'])
+    trees = [tree for tree in frame['navigation_inventory']['trees'] if selected_leaf(tree)]
     require(len(trees) == 1 and trees[0]['complete'], 'Start on one unit budget in the full project tree')
     selected = [r['path'] for r in trees[0]['rows'] if r['current']]
-    require(len(selected) == 1 and len(selected[0]) == 3, 'Expected one selected unit')
+    require(len(selected) == 1 and 2<=len(selected[0])<=12, 'Expected one selected unit')
     first = selected[0]
     paths = [r['path'] for r in trees[0]['rows']]
-    units = [p for p in paths if len(p) == 3]
+    units = [p for p in paths if len(p)==len(first) and p[:-1]==first[:-1]]
     validate_unit_paths(units)
-    require(len(units) <= 7 and all(p[:2] == first[:2] for p in units)
-            and sorted(paths) == sorted([first[:1], first[:2], *units]),
-            'Only a single complete parent with 1-7 sibling units is supported')
+    # Accept one complete ancestor chain and all immediate sibling units.
+    # Other branches would invalidate the existing single-parent cost reconciliation.
+    ancestors=[first[:i] for i in range(1,len(first))]
+    require(len(units)<=7 and sorted(paths)==sorted([*ancestors,*units]),
+            'Only one complete ancestor chain and 1-7 sibling units are supported')
     return [first] + [p for p in units if p != first]
 
 
@@ -230,7 +236,7 @@ def previous_review(file, document=None):
         for u in units:
             for key,tab in [('budget','预算书'), ('fees','费用汇总'), ('prices','人材机汇总')]:
                 check_view(u[key], u['path'], tab)
-        check_view(parent, paths[0][:2], '造价分析')
+        check_view(parent, paths[0][:-1], '造价分析')
         for frame in [parent] + [u[k] for u in units for k in ('budget','fees','prices')]:
             require(frame['status'] == 'observed' and frame['business_dispatches'] == 0
                     and frame['callback_on_app_thread'] is True and not frame.get('active_menu_actions')
@@ -337,7 +343,7 @@ def review(bridge, observe, verify_host, ctx, overview, previous=None):
         for old in previous['observations']:
             for key,tab in [('budget','预算书'), ('fees','费用汇总'), ('prices','人材机汇总')]:
                 references[(tuple(old['path']),tab)] = table_content(old[key])
-        references[(tuple(paths[0][:2]),'造价分析')] = table_content(previous['parent'])
+        references[(tuple(paths[0][:-1]),'造价分析')] = table_content(previous['parent'])
 
     def visit(path, tab, *, change_tab=False):
         target = dict(unit_path=[] if change_tab else path, tab=tab if change_tab else '', ribbon='')
@@ -370,7 +376,7 @@ def review(bridge, observe, verify_host, ctx, overview, previous=None):
         unit['fees'] = visit(unit['path'], '费用汇总', change_tab=i==0)
     for i,unit in enumerate(units):
         unit['prices'] = visit(unit['path'], '人材机汇总', change_tab=i==0)
-    parent = visit(paths[0][:2], '造价分析')
+    parent = visit(paths[0][:-1], '造价分析')
     restored = observe(paths[0])['capture']
     verify_host()
     check_view(restored, paths[0], '预算书')

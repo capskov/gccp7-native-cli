@@ -20,7 +20,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Assistant build failed' }
     Rename-Item -LiteralPath (Join-Path $bundle 'GCCP7-Price-Assistant') -NewName 'price-assistant'
     Copy-Item -LiteralPath README.md, LICENSE, THIRD-PARTY-NOTICES.md, CHANGELOG.md, llms.txt -Destination $bundle
-    Copy-Item -LiteralPath examples/setup-windows.ps1, examples/install-skill.ps1 -Destination $bundle
+    Copy-Item -LiteralPath examples/setup-windows.ps1, examples/install-skill.ps1, examples/check-compatibility.ps1 -Destination $bundle
     Copy-Item -LiteralPath docs -Destination $bundle -Recurse
     $skills = Join-Path $bundle 'skills'
     New-Item -ItemType Directory -Path $skills | Out-Null

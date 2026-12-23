@@ -96,6 +96,20 @@ class ReviewTests(TestCase):
         with self.assertRaises(Rejected):
             scope(self.unit['budget'])
 
+    def test_full_ancestor_chain_and_leaf_siblings(self):
+        path=['工程','大项','单项','甲']
+        tree=dict(complete=True,rows=[dict(path=path[:i],current=i==len(path)) for i in range(1,len(path)+1)])
+        tree['rows'].append(dict(path=path[:-1]+['乙'],current=False))
+        snapshot=dict(navigation_inventory=dict(trees=[tree]))
+        self.assertEqual(scope(snapshot),[path,path[:-1]+['乙']])
+        tree['rows'].append(dict(path=['工程','另一个大项'],current=False))
+        with self.assertRaises(Rejected):
+            scope(snapshot)
+        tree['rows'].pop()
+        tree['rows'].append(dict(path=path+['非叶'],current=False))
+        with self.assertRaises(Rejected):
+            scope(snapshot)
+
     def test_excess_units_and_duplicate_totals(self):
         tree=self.unit['budget']['navigation_inventory']['trees'][0]
         tree['rows'].extend(dict(path=['工程','单项',str(i)],current=False) for i in range(7))

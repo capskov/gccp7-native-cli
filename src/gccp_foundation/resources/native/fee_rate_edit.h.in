@@ -1,0 +1,87 @@
+#include <QTreeView>
+#include <QSet>
+static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &error) {
+    const auto op=req["operation"].toString();
+    if(op=="inspect")return true;
+    if((op!="fee.check" && op!="fee.rate") || QApplication::activeModalWidget() || QApplication::activePopupWidget()){
+        error="fee_view_not_ready"; return false;
+    }
+    const auto target=req["expected_target"].toObject();
+    auto mod=GetModuleHandleW(L"GLDTableView.dll");
+    auto getter=mod?reinterpret_cast<QAbstractItemModel* (__fastcall *)(const void*)>(
+        GetProcAddress(mod,"?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ")):nullptr;
+    if(!getter){error="fee_model_getter_missing";return false;}
+    QSet<QAbstractItemModel*> models;
+    const auto headers=target["headers"].toArray();
+    for(auto w:QApplication::allWidgets()){
+        if(!w->isVisible()||!w->inherits("GTPGSPTableView"))continue;
+        auto v=w->qt_metacast("GlodonAbstractItemView");auto m=v?getter(v):nullptr;
+        if(!m||m->thread()!=qApp->thread()||m->columnCount()!=headers.size())continue;
+        bool equal=true;
+        for(int c=0;c<headers.size();++c)
+            equal=equal && m->headerData(c,Qt::Horizontal).toString()==headers.at(c).toString();
+        if(equal) models.insert(m);
+    }
+    if(models.size()!=1){error="fee_model_not_unique";return false;}
+    auto m=*models.constBegin();
+    const auto expected=target["rows"].toArray();
+    if(m->rowCount()!=expected.size()||m->rowCount()<1||m->rowCount()>100){error="fee_row_count_changed";return false;}
+    for(int r=0;r<expected.size();++r){
+        const auto values=expected.at(r).toArray();
+        if(values.size()!=headers.size()){error="fee_snapshot_malformed";return false;}
+        for(int c=0;c<headers.size();++c){
+            auto i=m->index(r,c);
+            if(!i.isValid()||i.data(Qt::DisplayRole).toString()!=values.at(c).toString()){
+                error="fee_reviewed_snapshot_changed";return false;
+            }
+        }
+    }
+    const auto positions=target["unit"].toArray();
+    int selected=0;
+    for(auto w:QApplication::allWidgets()){
+        auto tree=qobject_cast<QTreeView*>(w);
+        if(!tree||!tree->isVisible()||!tree->model()||tree->model()->thread()!=qApp->thread())continue;
+        auto idx=tree->currentIndex();int level=positions.size();
+        while(idx.isValid() && level>0 && idx.data().toString()==positions.at(level-1).toString()){
+            auto parent=idx.parent(); int n=tree->model()->rowCount(parent), matches=0;
+            if(n>500)break;
+            for(int i=0;i<n;++i) if(tree->model()->index(i,0,parent).data().toString()==idx.data().toString())++matches;
+            if(matches!=1)break;
+            --level;idx=parent;
+        }
+        if(level==0&&!idx.isValid()) ++selected;
+    }
+    if(positions.size()<2||positions.size()>12||selected!=1){error="fee_exact_unit_changed";return false;}
+    const auto row=target["row"].toInt(-1);
+    const auto col=target["column"].toInt(-1);
+    // Only recognized original fee-rate cells; never write formulas or totals.
+    if(row<0||row>=m->rowCount()||col<0||col>=headers.size()){
+        error="fee_target_out_of_scope";return false;
+    }
+    const auto feeSummary=(headers.size()==10&&col==5&&headers.at(5).toString()=="费率(%)" &&
+          QStringList{"E","F","G","H"}.contains(m->index(row,1).data().toString()));
+    const auto policy=(target["policy_mode"].toBool()&&headers.size()==12&&row==0&&col>=7&&col<=11&&
+            headers.at(0).toString()=="取费专业|取费专业"&&
+            QStringList{"安全生产标准化措施费|安全生产","安全生产标准化措施费|文明施工",
+                        "安全生产标准化措施费|环境保护","安全生产标准化措施费|临时设施",
+                        "施工垃圾场外运输和消纳费|施工垃圾场外运输和消纳费"}.contains(headers.at(col).toString()));
+    if(!(feeSummary||policy)){
+        error="fee_target_out_of_scope";return false;
+    }
+    auto cell=m->index(row,col); auto value=target["value"].toString();
+    bool number=false; double parsed=value.toDouble(&number);
+    if(!number||parsed<0||parsed>100||cell.data().toString()!=target["expected"].toString()||
+       !(cell.flags()&Qt::ItemIsEditable)||!(cell.flags()&Qt::ItemIsEnabled)){
+        error="fee_field_not_editable";return false;
+    }
+    out["editable"]=true; out["fee_rate_before"]=cell.data(Qt::EditRole).toString();
+    if(op=="fee.check") return true;
+    static bool dispatched=false;
+    if(dispatched||!prepareStage(req,"01-before-fee-rate",error))return false;
+    dispatched=true;out["business_dispatches"]=1;
+    const bool accepted=m->setData(cell,value,Qt::EditRole);
+    out["setter_accepted"]=accepted;
+    out["fee_rate_after"]=cell.data(Qt::EditRole).toString();
+    if(!accepted){error="fee_setter_rejected";return false;}
+    return true;
+}

@@ -1,6 +1,7 @@
 from unittest import TestCase
+from unittest.mock import patch
 from gccp_foundation.application.native_cli import Rejected
-from gccp_foundation.application.native_supplement import reviewed_components, verify_supplement
+from gccp_foundation.application.native_supplement import reviewed_components, verify_supplement, supplement_quota
 
 
 class SupplementComponentsTests(TestCase):
@@ -14,6 +15,22 @@ class SupplementComponentsTests(TestCase):
                       dict(labor='NaN', material='0', machine='0')]:
             with self.subTest(value=value), self.assertRaises(Rejected):
                 reviewed_components(value)
+
+    @patch('gccp_foundation.application.native_supplement.runtime_config')
+    def test_components_never_commit_but_valid_values_reach_form_preflight(self,config):
+        request=dict(command_id='fixture',code='补A1',name='fixture',quantity='1',project_id='p',
+                     fee_components=dict(labor='12.3',material='0',machine='4.56'))
+        with self.assertRaises(Rejected):
+            supplement_quota(None,None,None,dict(request))
+        config.assert_not_called()
+        config.side_effect=Rejected('REACHED_INSPECTOR','fixture')
+        with self.assertRaisesRegex(Rejected,'fixture'):
+            supplement_quota(None,None,None,dict(request),check_only=True)
+        config.assert_called_once()
+        config.reset_mock()
+        with self.assertRaises(Rejected):
+            supplement_quota(None,None,None,dict(request,fee_components=dict(labor='0',material='0',machine='0')),check_only=True)
+        config.assert_not_called()
 
     def test_priced_insertion_only_changes_ancestor_totals(self):
         def row(path, values, depth):

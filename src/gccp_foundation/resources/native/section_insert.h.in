@@ -5,6 +5,7 @@
 #include <QAbstractScrollArea>
 #include <QContextMenuEvent>
 #include <QTimer>
+#include <QTreeView>
 
 static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &error) {
     const auto op = req["operation"].toString();
@@ -33,6 +34,35 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
         budget = widget; model = candidateModel; view = candidateView; ++matches;
     }
     if (matches != 1) { error = "section_budget_not_unique"; return false; }
+    if (target["path"].toString() == "/0") {
+        const auto names = target["first_unit"].toArray();
+        const auto root = model->index(0,0);
+        if (names.size() < 2 || names.size() > 12 || !target["child"].toBool()
+                || target["quota_anchor"].toBool() || model->rowCount()!=1 || model->rowCount(root)!=1
+                || QString::number(reinterpret_cast<quintptr>(model)) != target["first_model"].toString()) {
+            error = "first_budget_changed"; return false;
+        }
+        int selected = 0;
+        for (auto widget : QApplication::allWidgets()) {
+            auto tree = qobject_cast<QTreeView*>(widget);
+            if (!tree || !tree->isVisible() || !tree->model() || tree->model()->thread()!=qApp->thread()) continue;
+            auto item = tree->currentIndex();
+            int level = names.size();
+            while (item.isValid() && level>0 && item.data().toString()==names.at(level-1).toString()) {
+                const auto parent = item.parent();
+                const int n = tree->model()->rowCount(parent);
+                if (n>500) break;
+                int equal = 0;
+                for (int i=0;i<n;++i)
+                    if (tree->model()->index(i,0,parent).data().toString()==item.data().toString()) ++equal;
+                if (equal!=1) break;
+                --level;
+                item = parent;
+            }
+            if (level==0 && !item.isValid()) ++selected;
+        }
+        if (selected!=1) { error = "first_unit_selection_changed"; return false; }
+    }
     QModelIndex row;
     for (const auto &part : target["path"].toString().split('/', QString::SkipEmptyParts)) {
         bool ok = false;

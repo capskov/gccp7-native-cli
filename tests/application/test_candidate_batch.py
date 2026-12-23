@@ -12,7 +12,7 @@ from gccp_foundation.application.native_cli import Rejected, main
 from gccp_foundation.application.native_insert_audit import verify_insert
 from gccp_foundation.application.native_lookup import (
     budget_matches, evidence_candidate,
-    query_batch, verified_match,
+    query_batch, query_single, verified_match,
 )
 from gccp_foundation.application.native_quantity_batch import HEADERS
 from gccp_foundation.application.native_resource_scan import RESOURCE_HEADERS
@@ -70,12 +70,49 @@ class CandidateBatchTests(TestCase):
         bridge = Mock(records=[])
         closed = dict(query_windows=0)
         bridge.call.side_effect = [{},self.frame,dict(query_text='3-19',business_dispatches=0),
-                                   dict(self.frame,tables=[]),self.frame,{},closed]
+                                   dict(self.frame,tables=[]),self.frame,self.frame,{},closed]
         frames, after = query_batch(bridge,self.groups,CTX)
         self.assertEqual(after,closed)
         self.assertEqual(frames['3-19'], self.frame)
         self.assertEqual([c.args[0] for c in bridge.call.call_args_list],
-                         ['open','probe','search','inspect','inspect','close','probe'])
+                         ['open','probe','search','inspect','inspect','inspect','close','probe'])
+
+    @patch('gccp_foundation.application.native_lookup.time.sleep')
+    def test_partial_keeps_only_completely_observed_group_and_closes(self, sleep):
+        bridge = Mock(records=[])
+        closed = dict(query_windows=0)
+        missing = dict(self.frame, tables=[], query_text='1-1')
+        bridge.call.side_effect = [{},self.frame,
+                                   dict(query_text='1-1',business_dispatches=0),
+                                   *([missing] * 8),
+                                   dict(query_text='3-19',business_dispatches=0),self.frame,self.frame,{},closed]
+        groups = {'1-1':{'1-1':[['样本','园林']]}, **self.groups}
+        frames, after = query_batch(bridge,groups,CTX,allow_partial=True)
+        self.assertEqual(list(frames), ['3-19'])
+        self.assertEqual(after, closed)
+        self.assertEqual([c.args[0] for c in bridge.call.call_args_list][-2:], ['close','probe'])
+
+    @patch('gccp_foundation.application.native_lookup.time.sleep')
+    def test_partial_still_rejects_changed_native_context(self, sleep):
+        bridge = Mock(records=[])
+        bridge.call.side_effect = [{},self.frame,dict(query_text='3-19',business_dispatches=0),
+                                   dict(self.frame,pid=99),{},dict(query_windows=0)]
+        with self.assertRaises(Rejected):
+            query_batch(bridge,self.groups,CTX,allow_partial=True)
+        self.assertEqual([c.args[0] for c in bridge.call.call_args_list][-2:], ['close','probe'])
+
+    @patch('gccp_foundation.application.native_lookup.time.sleep')
+    def test_single_exact_search_requires_second_matching_frame(self,sleep):
+        bridge=Mock(records=[])
+        closed=dict(query_windows=0)
+        bridge.call.side_effect=[{},self.frame,dict(query_text='3-19',business_dispatches=0),
+                                 dict(self.frame,tables=[]),self.frame,self.frame,{},closed]
+        candidates,library,after=query_single(bridge,'3-19',self.vendors[0]['code'],CTX)
+        self.assertTrue(candidates)
+        self.assertEqual(library,self.vendors[0]['library'])
+        self.assertEqual(after,closed)
+        self.assertEqual([c.args[0] for c in bridge.call.call_args_list],
+                         ['open','probe','search','inspect','inspect','inspect','close','probe'])
 
     def test_foreign_binding_and_changed_index(self):
         store = Mock()

@@ -1,5 +1,10 @@
 # Agent 命令地图
 
+## 外部工作稿接续（0.5.2）
+
+见 [实战复盘与验收边界](field-readiness.md)。先运行 `gccp handoff-preflight --handoff <json> --source <工作稿>`，一次性核对数据结构、源摘要、定额候选与超范围操作。候选批查支持 `--allow-partial`，未核验条目不能写入。五至八位精度仅可使用明确的测试版和摘要开展验证，不是生产写入放行。
+
+
 按操作查看本页对应条目。精确参数以本机 `--help` 为准，亦见[参数参考](command-reference.md)。写数量前读[数量输入与回读](quantity-input.md)，不要把定额显示量当输入。
 
 整批任务先看[选路条件](estimating/efficiency.md)。命令受阻时核对[原回执](diagnostics.md)，不得改走界面写入。
@@ -34,13 +39,16 @@
 | 复用已套定额 | `gccp quota-clone` | 整个项目中选中普通定额父行，工料机显示开启，指定未定价且未锁量的主材 | 原生复制一次，在同一分部向下追加 1 至 5 条并逐条改名、填量、读回。见[定额复用](quota-reuse.md) |
 | 用已有概算筛选待查主材 | [gccp quota-reuse-plan --estimate](quota-reuse.md) | 完整联查、单位全路径和变体请求，可给原工程号与多份绑定扫描 | 离线合并证据、缩小明细读取范围，不导出写入计划 |
 | 核查复用候选 | [gccp quota-reuse-plan](quota-reuse.md) | 只读快照和计划 JSON，成组核查另给同一预算的 quota-resources、工程号和文件摘要 | 可起草多定额变体，精确核对主材，导出已有行的改量计划。复制候选另审，全程离线 |
+| 核对费用及调整已审费率 | `gccp fee-review` / `gccp fee-rate-edit` | 唯一完整单位路径、E/F/G/H 编码名称公式、旧率新率 | 原厂费表、完整身份校验，逐级分精度复核，详见候选边界 |
+| 补充费用组成 | `gccp material-edit --field quota-price --price-components` | 已核零价补项、完整身份、三个分类的已审直接单价 | 使用原厂单价分摊对话框，核预算价格及三类真实资源；未决用 supplement-price-verify，禁止重放 |
+| 原厂四位含量显式方案 | `gccp material-edit --resource-content --native-content-round4` | 完整定额与资源身份、原始含量、先 --check-only | 保留原始值、四位方案、量价差；默认不静默舍入 |
 | 补充零价子目 | `gccp quota-supplement` | 整个项目视图、选中目标分部内的直接子目，或用 `--navigate-anchor` | 打开原生表单、填写并提交一条补充子目，回读整份预算，无保存派发 |
 | 短距离顶进换算 | `gccp quota-short-drive-factor` | 整个项目视图、准确选中 `11-34`、标准换算页、工程量至多 60 m | 勾选内置人工及机械系数 1.15，检查主材与整份预算，无保存派发 |
 | 调价后刷新绑定 | `gccp bind --refresh-from-inspector ... --accept-price-updates` | 原进程和账本、操作者确认调价、整个项目视图、新保存文件的 SHA-256 | 核对同一预算，接受价格字段变化，保留新观察器 |
 | 删除一条预算行 | `gccp quota-delete` | 精确父项、完整名称、编号、单位和模式 | 分部路径模式还需 `--expected-quantity`，可用 `--expected-note`、`--path` 区分同量行，`--kind` 指定类别，`--navigate-target` 请求原生定位 |
 | 删除空分部 | `gccp section-delete` | 完整分部路径、唯一命令号、目标无子行 | 原生定位并移除空分部，读回层级和其余预算行 |
 | 新建预算分部或空白锚点 | `gccp section-insert` | 一级锚点路径、原名、唯一命令号。可加 `--child` 或 `--quota-anchor` | 实际插入后回读新增行和既有预算。用 `section-rename` 命名 |
-| 跨一级分部移动子目 | `gccp quota-move` | 原路径、编码、类别、原厂名称、单位、表达式、备注、唯一目标分部 | 当前候选先在 GPB7 副本上预检。出现待核命令时按原回执核对剪切、粘贴和总价 |
+| 跨一级分部移动子目 | `gccp quota-move` | 原路径、编码、类别、原厂名称、单位、表达式、备注、唯一目标分部 | 当前版本先在 GPB7 副本上预检。出现待核命令时按原回执核对剪切、粘贴和总价 |
 | 修改预算分部名称 | `gccp section-rename` | `native-inspect` 回读的分部行路径、原名称、新名称、唯一命令号 | 支持 `--check-only`。正式执行后核对目标名称和整棵预算树，保留待保存状态 |
 | 修改工程名称 | `gccp project-rename` | 当前工程树中的完整原名称、新名称、唯一命令号 | 支持 `--check-only`。正式执行后核对工程树名称和当前预算，使用 `project-save` 保存到原路径 |
 | 修改单位工程名称 | `gccp unit-rename` | 工程树的完整项目名称、当前单位工程名称、新名称、唯一命令号 | 支持 `--check-only`，核对单位工程名称和当前预算 |
@@ -88,6 +96,8 @@ gccp read-open --workcopy $estimate --expected-sha256 $sha --runtime-root $runti
 读取会改变当前选区，成功后停在最后一份预算。读取期间请勿并行切换工程、编辑或保存。各份快照按顺序取得，不保证同时点一致。失败后停止，检查报错序号、运行目录、当前视图和原文件身份，先前读到的部分不作为成功批次返回。
 
 ## 人材机载价
+
+0.5.2 试算副本可对单条历史工程价使用 price-apply --native-direct --trial-history <LiteCost 的 history.json>。仅处理明确标注 historical_trial 的原单价，需核实项目来源、原库记录、资源五列、汇总量和零价状态。此模式不作税价推断，不可代替正式询价。普通报价仍须核对含税与除税价格。原生程序可能把价源归为自行询价，保留外部核对记录。
 
 `price-view` 保留原完整 rows，并另返回 `missing_price_rows`（正用量且市场价为零或空白，包括锁价行）以及 `unclassified_price_rows`（字段异常需人工核对）。预算书补充子目的零单价不一定出现在人材机汇总，须另外核预算书；不把锁价、停计或无报价擅自改成有效报价。
 

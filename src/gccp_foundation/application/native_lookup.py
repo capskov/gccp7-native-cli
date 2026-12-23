@@ -84,7 +84,7 @@ def verified_match(vendor, data, ctx):
     return match_live_entry(vendor, dict(library=frame['candidate_library'], candidates=candidates))
 
 
-def query_batch(bridge, groups, ctx):
+def query_batch(bridge, groups, ctx, *, allow_partial=False):
     """One window, one search per group. Poll reads only, reserving space to close."""
     frames = {}
     bridge.call('open', timeout=30)
@@ -93,21 +93,30 @@ def query_batch(bridge, groups, ctx):
                        'QUOTA_QUERY_NOT_READY', 'The verified query controls did not become ready')
         for term, expected in groups.items():
             if len(bridge.records) >= 43:
+                if allow_partial:
+                    break
                 raise Rejected('QUERY_READ_LIMIT', 'Too few requests left to verify another code')
             receipt = bridge.call('search', expected_target=dict(code=term), timeout=30)
             if receipt.get('query_text') != term or receipt.get('business_dispatches') != 0:
                 raise Rejected('QUOTA_QUERY_CONTEXT_CHANGED', 'Search editor did not accept the exact code')
             # The edit control updates before GCCP's asynchronous query model.
             time.sleep(.4)
+            stable=None
             for _ in range(8):
                 if len(bridge.records) >= 45:
                     break
                 frame = bridge.call('inspect', timeout=15)
-                if covers_index(frame_candidates(frame, term, ctx), expected):
-                    frames[term] = frame
-                    break
+                candidates=frame_candidates(frame,term,ctx)
+                key=(frame.get('candidate_library'),candidates)
+                if covers_index(candidates,expected):
+                    if key==stable:
+                        frames[term]=frame
+                        break
+                    stable=key
+                else:
+                    stable=None
                 time.sleep(.15)
-            if term not in frames:
+            if term not in frames and not allow_partial:
                 raise Rejected('CANDIDATE_NOT_OBSERVED', f'No complete index match for {list(expected)}')
     finally:
         # A pending request must never be overwritten by a cleanup request.
@@ -117,6 +126,35 @@ def query_batch(bridge, groups, ctx):
                                'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close',
                                attempts=min(12, 48-len(bridge.records)))
     return frames, after
+
+
+def query_single(bridge, term, code, ctx):
+    """Use the same bounded query panel and require two consecutive complete candidate results."""
+    stable=None
+    bridge.call('open',timeout=30)
+    try:
+        wait_for_query(bridge,lambda s: s['query_windows']==1 and s['query_search_ready'] and s['query_close_ready'],
+                       'QUOTA_QUERY_NOT_READY','The verified query controls did not become ready')
+        receipt=bridge.call('search',expected_target=dict(code=term),timeout=30)
+        if receipt.get('query_text')!=term or receipt.get('business_dispatches')!=0:
+            raise Rejected('QUOTA_QUERY_CONTEXT_CHANGED','Exact query term was not accepted')
+        for _ in range(12):
+            frame=bridge.call('inspect',timeout=15)
+            candidates=frame_candidates(frame,term,ctx)
+            matches=[candidate for candidate in candidates if candidate['code']==code]
+            key=(frame.get('candidate_library'),candidates)
+            if matches and key==stable:
+                library=frame['candidate_library']
+                break
+            stable=key if matches else None
+            time.sleep(.4)
+        else:
+            raise Rejected('CANDIDATE_NOT_OBSERVED','No stable exact candidate result')
+    finally:
+        bridge.call('close',timeout=30)
+        after=wait_for_query(bridge,lambda s:s['query_windows']==0,
+                             'QUOTA_QUERY_CLOSE_NOT_VERIFIED','The query window did not close')
+    return matches,library,after
 
 
 def evidence_candidate(store, project_id, evidence_id, vendor):
@@ -157,8 +195,10 @@ def budget_matches(budget, matches):
     return [existing.get((m['code'],m['name'],m['unit']), []) for m in matches]
 
 
-def lookup(state, runtime_root, project_id, code, *, search=None, query_action=None, vendor_ids=None):
+def lookup(state, runtime_root, project_id, code, *, search=None, query_action=None, vendor_ids=None, allow_partial=False):
     codes = None
+    if allow_partial and vendor_ids is None:
+        raise Rejected('VENDOR_LIST_INVALID', 'Partial lookup requires a vendor ID batch')
     if vendor_ids is not None:
         from .vendor_catalog import candidate_groups
         vendors, groups = candidate_groups(vendor_ids)
@@ -189,7 +229,7 @@ def lookup(state, runtime_root, project_id, code, *, search=None, query_action=N
             directory.mkdir(parents=True, exist_ok=False)
             for name, content in render_lookup(directory, command, asdict(ctx), profile,
                                                project_window_prefix(meta['workcopy_path']), search or code or '',
-                                               codes=codes).items():
+                                               codes=codes or ([search or code] if not query_action else None)).items():
                 (directory/name).write_text(content, encoding='utf-8', newline=chr(10))
             compile_bridge(directory)
             bridge = load_bridge(directory)
@@ -213,43 +253,40 @@ def lookup(state, runtime_root, project_id, code, *, search=None, query_action=N
                 raise Rejected('QUOTA_QUERY_ALREADY_OPEN', 'Use quota-candidates --close-query to clear the existing query window')
             if codes:
                 original = table(before, '工程量表达式')
-                frames, after = query_batch(bridge, groups, ctx)
+                frames, after = query_batch(bridge, groups, ctx, allow_partial=allow_partial)
                 manager.validate_session(ctx)
                 final = table(after, '工程量表达式')
                 if any(original[k] != final[k] for k in ('headers','rows','model_id_session_only','widget_id_session_only')):
                     raise Rejected('QUOTA_QUERY_BUDGET_CHANGED', 'Budget changed during lookup')
-                result = dict(runtime=str(directory), session=asdict(ctx), vendors=vendors, frames=frames, groups=groups,
+                # Keep proven groups even if a different query group was incomplete.
+                # Evidence contains ONLY verified groups and their matching vendors.
+                covered = {code for term, group in groups.items() if term in frames for code in group}
+                verified_vendors = [v for v in vendors if v['code'] in covered]
+                deferred_vendors = [v for v in vendors if v['code'] not in covered]
+                result = dict(runtime=str(directory), session=asdict(ctx), vendors=verified_vendors,
+                              frames=frames, groups={term: group for term, group in groups.items() if term in frames},
                               before=before, after=after, ipc_records=bridge.records)
-                matches = [verified_match(v, result, ctx) for v in vendors]
+                matches = [verified_match(v, result, ctx) for v in verified_vendors]
                 existing = budget_matches(final, matches)
-                evidence = store.put_evidence(project_id, ctx.session_id, 'quota_candidate_batch', result)
-                return dict(project_id=project_id, candidate_evidence=evidence, search_count=len(codes),
-                            searches={term: list(group) for term, group in groups.items()},
-                            entries=[dict(vendor_entry=v, matched_candidate=m, review_existing_rows=found)
-                                     for v,m,found in zip(vendors, matches, existing, strict=True)],
-                            runtime=str(directory), ipc_records=bridge.records, budget_unchanged=True,
-                            business_dispatches=0, save_dispatches=0, insert_dispatches=0)
-            bridge.call('open', timeout=30)
-            try:
-                wait_for_query(bridge, lambda s: s['query_search_ready'] and s['query_close_ready'],
-                               'QUOTA_QUERY_NOT_READY', 'The expected query search and close controls did not become ready')
-                bridge.call('search', timeout=30)
-                for _ in range(12):
-                    capture = bridge.call('inspect', timeout=15)
-                    models = [t for t in capture['tables'] if len(t['headers']) == 5 and t['headers'][4] == '专业' and t['complete']]
-                    if len(models) == 1:
-                        candidates = [dict(code=v[0], name=v[1], unit=v[2], specialty=v[4])
-                                      for r in models[0]['rows'] if (v:=r['values'])[0] == code]
-                        if candidates:
-                            return dict(library=capture['candidate_library'], candidates=candidates,
-                                        insert_dispatches=0, runtime=str(directory))
-                    time.sleep(.4)
-                raise Rejected('CANDIDATE_NOT_OBSERVED', 'No exact result observed within the bounded query')
-            finally:
-                current = bridge.call('probe', timeout=15)
-                if current['query_close_ready']:
-                    bridge.call('close', timeout=30)
-                    wait_for_query(bridge, lambda s: s['query_windows'] == 0,
-                                   'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close')
-                elif current['query_windows']:
-                    raise Rejected('QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The existing query window could not be safely closed')
+                evidence = store.put_evidence(project_id, ctx.session_id, 'quota_candidate_batch', result) if verified_vendors else None
+                response = dict(project_id=project_id, candidate_evidence=evidence, search_count=len(codes),
+                                searches={term: list(group) for term, group in groups.items()},
+                                entries=[dict(vendor_entry=v, matched_candidate=m, review_existing_rows=found)
+                                         for v,m,found in zip(verified_vendors, matches, existing, strict=True)],
+                                runtime=str(directory), ipc_records=bridge.records, budget_unchanged=True,
+                                business_dispatches=0, save_dispatches=0, insert_dispatches=0)
+                if allow_partial:
+                    response.update(all_candidates_verified=not deferred_vendors,
+                                    verified_searches=list(frames),
+                                    deferred_entries=[dict(vendor_entry=v, reason='complete_index_not_observed',
+                                                           next_read='quota-candidates --vendor-id '+str(v['vendor_id']))
+                                                      for v in deferred_vendors])
+                return response
+            original = table(before,'工程量表达式')
+            candidates,library,after=query_single(bridge,search or code,code,ctx)
+            manager.validate_session(ctx)
+            final=table(after,'工程量表达式')
+            if any(original[k]!=final[k] for k in ('headers','rows','model_id_session_only','widget_id_session_only')):
+                raise Rejected('QUOTA_QUERY_BUDGET_CHANGED','Budget changed during exact candidate lookup')
+            return dict(library=library,candidates=candidates,insert_dispatches=0,
+                        business_dispatches=0,budget_unchanged=True,runtime=str(directory))

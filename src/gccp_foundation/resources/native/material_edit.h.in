@@ -64,10 +64,24 @@ static bool editProjectTreeName(const QJsonObject &req, const QJsonObject &targe
         if (!projectTree || !(item.flags() & Qt::ItemIsEnabled) || !(item.flags() & Qt::ItemIsSelectable)) {
             error = "project_unit_not_selectable"; return false;
         }
+        if (!unitPath.isEmpty() && model->rowCount(item) != 0) {
+            error = "project_unit_not_leaf"; return false;
+        }
+        QPersistentModelIndex wanted(item);
         projectTree->setCurrentIndex(item);
         if (projectTree->currentIndex() != item || !QMetaObject::invokeMethod(
                 projectTree, "clicked", Qt::DirectConnection, Q_ARG(QModelIndex, item))) {
             error = "project_unit_selection_not_verified"; return false;
+        }
+        if (!unitPath.isEmpty()) {
+            QModelIndex current = projectTree->currentIndex();
+            if (!wanted.isValid() || current != wanted || projectTree->model() != model) {
+                error = "project_unit_selection_not_verified"; return false;
+            }
+            QJsonArray actual;
+            while (current.isValid()) { actual.prepend(current.data().toString()); current=current.parent(); }
+            if (actual != unitPath) { error = "unit_path_readback_changed"; return false; }
+            out["unit_path_after"] = actual;
         }
         out["application_selection_changed"] = true;
         out["tree_name"] = unit;
@@ -351,6 +365,51 @@ static bool nativeOperation(const QJsonObject &req, QJsonObject &out, QString &e
             if(button->text()=="取消")++no;
         }
         if(distribution!=1 || labels!=3 || fields!=3 || nonzero!=1 || yes!=1 || no!=1){error="price_distribution_controls_changed";return false;}
+        if(target.contains("price_components")){
+            const auto components=target["price_components"].toObject();
+            const QStringList names{"人工费","材料费","机械费"};
+            const QStringList keys{"labor","material","machine"};
+            QSet<QLineEdit*> matchedFields;
+            QList<QLineEdit*> alloc;
+            QJsonArray geometry;
+            for(int i=0;i<3;++i){
+                QLabel *found=nullptr;int count=0;
+                for(auto label:modal->findChildren<QLabel*>())if(label->isVisible() &&
+                    QTextDocumentFragment::fromHtml(label->text()).toPlainText().simplified().remove(' ')==names.at(i)){
+                    ++count;found=label;
+                }
+                if(count!=1){error="price_allocation_label_ambiguous";return false;}
+                auto lp=found->mapTo(modal,found->rect().center());
+                QLineEdit *selectedField=nullptr;int fieldsMatched=0;
+                for(auto field:modal->findChildren<QLineEdit*>())if(field->isVisible()&&field->isEnabled()&&!field->isReadOnly()){
+                    auto fp=field->mapTo(modal,field->rect().center());
+                    geometry.append(QJsonObject{{"component",names.at(i)},{"label_x",lp.x()},{"label_y",lp.y()},
+                                                {"field_x",fp.x()},{"field_y",fp.y()},{"field_name",field->objectName()}});
+                    if(qAbs(lp.y()-fp.y())<=6&&fp.x()>lp.x()){++fieldsMatched;selectedField=field;}
+                }
+                out["allocation_geometry"]=geometry;
+                if(fieldsMatched!=1||matchedFields.contains(selectedField)){error="price_allocation_field_ambiguous";return false;}
+                matchedFields.insert(selectedField);alloc.append(selectedField);
+            }
+            double total=0;
+            for(int i=0;i<3;++i){auto field=alloc.at(i); auto v=components[keys.at(i)].toString();
+                bool num=false;auto d=v.toDouble(&num);if(!num||d<0){error="price_allocation_invalid";return false;}
+                total+=d;
+            }
+            if(qAbs(total-price.toDouble())>0.0000001){error="price_allocation_total_differs";return false;}
+            for(int i=0;i<3;++i){
+                auto field=alloc.at(i);field->setFocus();field->selectAll();field->insert(components[keys.at(i)].toString());
+            }
+            accept->setFocus();
+            QJsonObject actual;
+            for(int i=0;i<3;++i){
+                auto v=alloc.at(i)->text();if(v.toDouble()!=components[keys.at(i)].toString().toDouble()){
+                    error="price_allocation_readback_differs";return false;}
+                actual[keys.at(i)]=v;
+            }
+            if(!accept->isEnabled()){error="price_allocation_not_confirmable";return false;}
+            out["allocation_form_readback"]=actual;
+        }
         out["business_dispatches"]=1;out["supplement_price_confirmation"]=true;accept->click();return true;
     }
     if (cancelQuantity) {

@@ -1,6 +1,21 @@
 # 建立一级、二级预算分部并套定额
 
-适用于 CLI v0.3.2。预算分部是预算书里的“部”行。
+预算分部是预算书里的“部”行。
+
+### 0.5.2.dev1 空概算建第一个分部
+
+先核实 GPB7 副本、单位工程树完整路径和当前预算模型。仅允许预算书为“整个项目”与一条零金额空白定额的情况。不同单位可能复用同一模型标识，须同时核对工程树路径。用当前观察器的 model_id_session_only 作为 $model，$base 沿用当前项目绑定，$newId 为单次操作号。
+
+~~~powershell
+$first = @('--path','/0','--expected','整个项目','--first-section-model',$model,
+           '--first-unit-path',$projectTitle,'--first-unit-path',$singleTitle,
+           '--first-unit-path',$unitTitle,'--command-id',$newId)
+gccp section-insert @base @first --check-only
+# 核对目标单位和空行后再执行
+gccp section-insert @base @first
+~~~
+
+核对新分部及空行所在位置，再用 section-rename 命名。继续创建下一级且要移入现有空行时，使用 --child --wrap-existing。首条定额用单条模式，不走批量套项。
 
 ## 在预算书中用 CLI 建分部
 

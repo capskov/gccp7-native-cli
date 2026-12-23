@@ -169,13 +169,17 @@ class SessionManager:
 
                 same_rows = indexed_summary(previous_capture) == indexed_summary(capture)
             else:
-                same_rows = table(previous_capture, '工程量表达式')['rows'] == table(capture, '工程量表达式')['rows']
+                previous_budget=table(previous_capture,'工程量表达式')
+                current_budget=table(capture,'工程量表达式')
+                same_rows=(previous_budget['headers']==current_budget['headers']
+                           and previous_budget['rows']==current_budget['rows'])
             unchanged = (
                 proof.get('disk_crc_verified') is True
                 and self.reviewed_baseline_reference(row) == (proof['prior_artifact_id'], previous['kind'])
                 and previous['session_id'] == session.session_id
                 and previous['data']['capture'].get('pid') == session.pid
                 and previous['data']['capture'].get('created_filetime') == session.created_filetime
+                and capture.get('business_dispatches') == 0
                 and same_rows)
         if (not (user_review or unchanged) or evidence['session_id'] != session.session_id
                 or proof.get('session') != asdict(session)
@@ -254,6 +258,16 @@ class SessionManager:
                     if evidence['kind'] in ('new_quota_quantity_and_resources_verified', 'native_cli_open_save_readback',
                                             'native_rounded_quantity_readback'):
                         return ref, evidence['kind']
+        # Only before any business command or owner exists: the first bound
+        # inspection is an exact baseline for no-dispatch recovery.
+        if not latest and not project['owner']:
+            metadata=loads(project['metadata'])
+            initial=metadata.get('initial_bound_budget')
+            if initial and initial.get('session_id')==metadata.get('session',{}).get('session_id'):
+                ref=initial.get('artifact_id')
+                artifact=self.ledger.read_evidence(ref,project['project_id'])
+                if artifact['kind']=='native_initial_bound_budget' and artifact['session_id']==initial['session_id']:
+                    return ref,artifact['kind']
         raise error('EVIDENCE_MISMATCH', 'Latest verified budget snapshot is required')
 
     def reconcile_open_native_save(self, session, expected_saved_sha256):

@@ -61,7 +61,7 @@ options:
 usage: gccp quota-candidates [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id
                              PROJECT_ID
                              (--code CODE | --vendor-id VENDOR_ID | --vendor-ids VENDOR_IDS [VENDOR_IDS ...] | --entry-id ENTRY_ID | --query-status | --close-query)
-                             [--db DB]
+                             [--db DB] [--allow-partial]
 
 options:
   -h, --help            show this help message and exit
@@ -77,6 +77,8 @@ options:
   --query-status        Inspect the current native query window without writing
   --close-query         Close one verified native query window and verify the budget
   --db DB
+  --allow-partial       For --vendor-ids only: keep verified groups, explicitly defer incomplete
+                        groups; no relaxed evidence
 ~~~
 
 ## gccp read-open
@@ -198,7 +200,8 @@ options:
 ## gccp price-apply
 
 ~~~text
-usage: gccp price-apply [-h] --command-id COMMAND_ID --request REQUEST [--native-direct]
+usage: gccp price-apply [-h] --command-id COMMAND_ID --request REQUEST
+                        [--trial-history TRIAL_HISTORY] [--native-direct]
                         [--assistant-root ASSISTANT_ROOT] [--check-only | --select-only] --state
                         STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
 
@@ -206,6 +209,9 @@ options:
   -h, --help            show this help message and exit
   --command-id COMMAND_ID
   --request REQUEST
+  --trial-history TRIAL_HISTORY
+                        For a provisional zero-price trial only, verify a LiteCost history.json
+                        entry
   --native-direct       Set one reviewed market price through the native model
   --assistant-root ASSISTANT_ROOT
                         Existing Guangcai quotation adapter checkout
@@ -490,7 +496,8 @@ usage: gccp quota-supplement [-h] --state STATE --runtime-root RUNTIME_ROOT --in
                              --project-id PROJECT_ID --code CODE --name NAME --quantity QUANTITY
                              --command-id COMMAND_ID --unit {m,m2,m3,段,项,套,组,个,处,道}
                              --parent-section PARENT_SECTION [--navigate-anchor]
-                             [--fee-components FEE_COMPONENTS] [--check-only]
+                             [--fee-components FEE_COMPONENTS]
+                             [--trial-components-sha256 TRIAL_COMPONENTS_SHA256] [--check-only]
 
 options:
   -h, --help            show this help message and exit
@@ -506,7 +513,10 @@ options:
   --parent-section PARENT_SECTION
   --navigate-anchor
   --fee-components FEE_COMPONENTS
-                        Disabled: component form values are not yet verified to persist
+                        Only with --check-only: review labor/material/machine form values and
+                        cancel; component persistence remains disabled
+  --trial-components-sha256 TRIAL_COMPONENTS_SHA256
+                        TEST ONLY: reviewed test GPB7 for component persistence verification
   --check-only          Open the original form, check fields and cancel without changing the
                         budget
 ~~~
@@ -521,7 +531,10 @@ usage: gccp material-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --proje
                           {name,content,quota-name,quota-note,concrete-grade,quota-price}
                           [--quota-name QUOTA_NAME] [--quota-unit QUOTA_UNIT] [--resource-name]
                           [--resource-spec] [--resource-content] [--select-quota SELECT_QUOTA]
-                          [--expect-unpriced] [--check-only]
+                          [--expect-unpriced] [--trial-content-sha256 TRIAL_CONTENT_SHA256]
+                          [--native-content-round4] [--price-components PRICE_COMPONENTS]
+                          [--trial-price-components-sha256 TRIAL_PRICE_COMPONENTS_SHA256]
+                          [--check-only]
 
 options:
   -h, --help            show this help message and exit
@@ -548,6 +561,17 @@ options:
                         Select this verified parent quota path before a resource edit
   --expect-unpriced     Require an unpriced material before a name edit; block unexpected price
                         readback
+  --trial-content-sha256 TRIAL_CONTENT_SHA256
+                        TEST ONLY: reviewed SHA256 of a GPB7 named 测试版; allow exact resource
+                        content up to eight decimals, reject any rounded readback
+  --native-content-round4
+                        Explicitly review and apply a four-place resource content plan; report
+                        original value, quantity and amount delta. Use --check-only first.
+  --price-components PRICE_COMPONENTS
+                        Allocate exact labor/material/machine costs for an identified zero-price
+                        supplement via original price distribution
+  --trial-price-components-sha256 TRIAL_PRICE_COMPONENTS_SHA256
+                        Reviewed GPB7 test copy SHA256 for exact price allocation
   --check-only
 ~~~
 
@@ -750,7 +774,9 @@ options:
 ~~~text
 usage: gccp unit-select [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
                         --project-name PROJECT_NAME --unit-name UNIT_NAME --expected-section
-                        EXPECTED_SECTION [--reviewed-file-sha256 REVIEWED_FILE_SHA256]
+                        EXPECTED_SECTION [--unit-path UNIT_PATH]
+                        [--expected-section-path EXPECTED_SECTION_PATH]
+                        [--reviewed-file-sha256 REVIEWED_FILE_SHA256]
 
 options:
   -h, --help            show this help message and exit
@@ -760,6 +786,10 @@ options:
   --project-name PROJECT_NAME
   --unit-name UNIT_NAME
   --expected-section EXPECTED_SECTION
+  --unit-path UNIT_PATH
+                        Exact hierarchy names from project root through leaf; repeat each level
+  --expected-section-path EXPECTED_SECTION_PATH
+                        Exact complete section hierarchy; repeat each level
   --reviewed-file-sha256 REVIEWED_FILE_SHA256
                         Restore a read-only unit view after a reviewed file replacement
 ~~~
@@ -963,7 +993,9 @@ options:
 ~~~text
 usage: gccp section-insert [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
                            --command-id COMMAND_ID --path PATH --expected EXPECTED
-                           [--quota-anchor | --child] [--wrap-existing] [--check-only]
+                           [--first-section-model MODEL_ID] [--first-unit-path FIRST_UNIT_PATH]
+                           [--quota-anchor] [--child] [--wrap-existing]
+                           [--trial-section-sha256 TRIAL_SECTION_SHA256] [--check-only]
 
 options:
   -h, --help            show this help message and exit
@@ -973,9 +1005,16 @@ options:
   --command-id COMMAND_ID
   --path PATH
   --expected EXPECTED
+  --first-section-model MODEL_ID
+                        Create the first section under /0 in this reviewed empty GPB7 budget model
+  --first-unit-path FIRST_UNIT_PATH
+                        Repeat for each level of the reviewed project tree
   --quota-anchor        Insert a blank quota into an empty section
   --child               Insert beneath the reviewed section
   --wrap-existing       Authorize wrapping direct quotas when creating the first child
+  --trial-section-sha256 TRIAL_SECTION_SHA256
+                        TEST ONLY: reviewed SHA256 of a GPB7 named 测试版 for nested section write
+                        verification
   --check-only
 ~~~
 
@@ -1196,4 +1235,140 @@ options:
   -h, --help            show this help message and exit
   --state STATE
   --command-id COMMAND_ID
+~~~
+
+## gccp compatibility
+
+~~~text
+usage: gccp compatibility [-h] [--gccp-root GCCP_ROOT]
+
+options:
+  -h, --help            show this help message and exit
+  --gccp-root GCCP_ROOT
+                        Existing installation root containing Bin and Construction
+~~~
+
+## gccp handoff-preflight
+
+~~~text
+usage: gccp handoff-preflight [-h] --handoff HANDOFF [--source SOURCE] [--emit-draft-batches]
+
+options:
+  -h, --help            show this help message and exit
+  --handoff HANDOFF
+  --source SOURCE       Optional original workfile for SHA256 verification
+  --emit-draft-batches  Include reviewed natural-unit draft items in batches of at most five; no
+                        write approval
+~~~
+
+## gccp fee-review
+
+~~~text
+usage: gccp fee-review [-h] --snapshot SNAPSHOT --expected EXPECTED
+
+options:
+  -h, --help           show this help message and exit
+  --snapshot SNAPSHOT
+  --expected EXPECTED
+~~~
+
+## gccp recover-autosave
+
+~~~text
+usage: gccp recover-autosave [-h] --state STATE --runtime-root RUNTIME_ROOT --inspector INSPECTOR
+                             --project-id PROJECT_ID
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --inspector INSPECTOR
+  --project-id PROJECT_ID
+~~~
+
+## gccp fee-rate-edit
+
+~~~text
+usage: gccp fee-rate-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
+                          --command-id COMMAND_ID --code CODE --name NAME --formula FORMULA
+                          --expected EXPECTED --value VALUE --unit-path UNIT_PATH
+                          [--trial-sha256 TRIAL_SHA256] [--check-only]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --code CODE
+  --name NAME
+  --formula FORMULA
+  --expected EXPECTED
+  --value VALUE
+  --unit-path UNIT_PATH
+  --trial-sha256 TRIAL_SHA256
+                        Reviewed GPB7 test copy SHA256
+  --check-only
+~~~
+
+## gccp measure-rate-edit
+
+~~~text
+usage: gccp measure-rate-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --basis-snapshot
+                              BASIS_SNAPSHOT --project-id PROJECT_ID --command-id COMMAND_ID
+                              --path PATH --name NAME --formula FORMULA --expected EXPECTED
+                              --value VALUE --trial-sha256 TRIAL_SHA256 --unit-path UNIT_PATH
+                              [--check-only]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --basis-snapshot BASIS_SNAPSHOT
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --path PATH
+  --name NAME
+  --formula FORMULA
+  --expected EXPECTED
+  --value VALUE
+  --trial-sha256 TRIAL_SHA256
+  --unit-path UNIT_PATH
+  --check-only
+~~~
+
+## gccp fee-policy-edit
+
+~~~text
+usage: gccp fee-policy-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
+                            --command-id COMMAND_ID --field FIELD --expected EXPECTED --value
+                            VALUE --trial-sha256 TRIAL_SHA256 --unit-path UNIT_PATH
+                            --policy-identity POLICY_IDENTITY [--check-only]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --field FIELD
+  --expected EXPECTED
+  --value VALUE
+  --trial-sha256 TRIAL_SHA256
+  --unit-path UNIT_PATH
+  --policy-identity POLICY_IDENTITY
+  --check-only
+~~~
+
+## gccp supplement-price-verify
+
+~~~text
+usage: gccp supplement-price-verify [-h] --state STATE --command-id COMMAND_ID --inspector
+                                    INSPECTOR
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --command-id COMMAND_ID
+  --inspector INSPECTOR
 ~~~

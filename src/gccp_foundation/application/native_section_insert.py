@@ -50,10 +50,76 @@ def wrapped_section_path(before, after, parent):
     return candidate
 
 
+EMPTY_ROOT = ['', '', '整个项目', '', '', '', '0', '', '0', '', '0', '', '']
+EMPTY_QUOTA = ['', '定', '', '', '', '0', '0', '0', '0', '', '0', '', '']
+
+
+def first_anchor(request, table):
+    model = request['first_model']
+    unit = request.get('first_unit', [])
+    if not 2 <= len(unit) <= 12 or not all(isinstance(v,str) and v.strip() for v in unit):
+        raise native.Rejected('FIRST_UNIT_INVALID', 'Review the full unit path before the first insertion')
+    if (not re.fullmatch(r'[1-9]\d{0,19}', model) or request['path'] != '/0'
+            or request['expected'] != '整个项目' or not request['child']
+            or request['quota_anchor'] or request.get('wrap_existing')
+            or not table.get('complete') or table.get('model_id_session_only') != model
+            or table.get('root_rows') != 1 or len(table.get('rows', [])) != 2
+            or {k: v['values'] for k,v in native.rows(table).items()} != {'/0': EMPTY_ROOT, '/0/0': EMPTY_QUOTA}):
+        raise native.Rejected('FIRST_SECTION_MISMATCH', 'Review the exact empty unit model and its sole blank quota')
+
+
+def first_result(original, revised):
+    # The initial zero quota may be wrapped by the first native section.
+    if {k: v['values'] for k,v in original.items()} != {'/0': EMPTY_ROOT, '/0/0': EMPTY_QUOTA}:
+        raise ValueError('The original budget was not empty')
+    values = {k:v['values'] for k,v in revised.items()}
+    section = values.get('/0/0', [])
+    if (values.get('/0') != EMPTY_ROOT or section[:5] != ['', '部', '', '', '']
+            or len(section) != len(EMPTY_ROOT) or section[8] != '0'
+            or any(v not in ('', '0') for v in section[5:])):
+        raise ValueError('Expected one zero-value blank section under the project')
+    other = {k:v for k,v in values.items() if k not in ('/0','/0/0')}
+    if other not in ({'/0/0/0': EMPTY_QUOTA}, {'/0/1': EMPTY_QUOTA}):
+        raise ValueError('The original blank quota was not preserved')
+    return '/0/0'
+
+
+def insertion_parent(request):
+    path=request['path']
+    return path if request['child'] or request['quota_anchor'] else path.rsplit('/',1)[0]
+
+
+def validate_insertion_scope(request, *, check_only=False):
+    path=request['path']
+    first='first_model' in request
+    if not re.fullmatch(r'/0' if first else r'/0(?:/\d+){1,10}',path):
+        raise native.Rejected('SECTION_ANCHOR_INVALID','Provide an exact, bounded budget section path')
+    nested=not first and path.count('/')>2
+    trial='trial_section_sha256' in request
+    if trial and (not nested or not re.fullmatch(r'[a-f0-9]{64}',request['trial_section_sha256'])):
+        raise native.Rejected('SECTION_TRIAL_INVALID','Nested test section requires the reviewed GPB7 SHA256')
+    # The original application saved and reopened a same-parent sibling insertion
+    # at /0/0/2 -> /0/0/3. Only that bounded structural shape is promoted.
+    verified_sibling = (path.count('/') == 3 and not request['child']
+                        and not request['quota_anchor'])
+    if nested and not (check_only or trial or verified_sibling):
+        raise native.Rejected('NESTED_SECTION_TEST_ONLY',
+                              'Deep nested, child, and quota-anchor writes require a reviewed test workcopy')
+    return nested
+
+
+def verify_nested_trial(request,workcopy):
+    """The same path and digest gate as resource precision experiments."""
+    from .native_material_edit import verify_content_trial
+    verify_content_trial(dict(trial_content_sha256=request['trial_section_sha256']),workcopy)
+
+
 def insert_section(state, runtime_root, request, *, check_only=False):
     command, project_id, path = (request[key] for key in ('command_id', 'project_id', 'path'))
-    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', command) or not re.fullmatch(r'/0/\d+', path):
-        raise native.Rejected('SECTION_ANCHOR_INVALID', 'Use an exact top-level section path and a unique command ID')
+    first = 'first_model' in request
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', command):
+        raise native.Rejected('SECTION_ANCHOR_INVALID', 'Use a unique command ID')
+    nested=validate_insertion_scope(request,check_only=check_only)
     signature = native.digest(request)
     with closing(native.Ledger(state)) as store:
         native.initialize_commands(store)
@@ -73,20 +139,26 @@ def insert_section(state, runtime_root, request, *, check_only=False):
                     or store.db.execute("SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'",
                                         (project_id,)).fetchone()):
                 raise native.Rejected('PROJECT_NEEDS_RECONCILIATION', 'Resolve the pending command before inserting')
+            if 'trial_section_sha256' in request:
+                verify_nested_trial(request,meta['workcopy_path'])
             directory = Path(runtime_root).resolve() / 'section-insert' / uuid.uuid4().hex
             bridge = native.build_material_bridge(directory, command, meta, profile,
                                                   operation='section.insert', template='section_insert.h.in')
             before = bridge.call('inspect', timeout=25)
             original = native.rows(native.table(before, '工程量表达式'))
             values = original.get(path, {}).get('values', [])
-            if values[:3] != ['', '部', request['expected']] or not request['expected']:
+            if first:
+                if not str(meta['workcopy_path']).lower().endswith('.gpb7'):
+                    raise native.Rejected('FIRST_SECTION_FORMAT', 'An empty GPB7 unit is required')
+                first_anchor(request, native.table(before, '工程量表达式'))
+            elif values[:3] != ['', '部', request['expected']] or not request['expected']:
                 raise native.Rejected('SECTION_TARGET_MISMATCH', 'Anchor does not match the reviewed section')
-            parent = path if request['child'] or request['quota_anchor'] else '/0'
+            parent = insertion_parent(request)
             has_existing_children = any(key.startswith(path + '/') for key in original)
             wrap_existing = request.get('wrap_existing', False)
             if wrap_existing and not request['child']:
                 raise native.Rejected('SECTION_WRAP_REQUIRES_CHILD', 'Use --wrap-existing only with --child')
-            if request['child'] and has_existing_children and not wrap_existing:
+            if not first and request['child'] and has_existing_children and not wrap_existing:
                 raise native.Rejected('SECTION_WRAP_REVIEW_REQUIRED',
                                       'Native first-child insertion wraps existing rows; use --wrap-existing to authorize that layout')
             if wrap_existing and any(key.rsplit('/', 1)[0] == path and row['values'][1] == '部'
@@ -98,9 +170,12 @@ def insert_section(state, runtime_root, request, *, check_only=False):
                    for key, row in original.items()):
                 raise native.Rejected('SECTION_ALREADY_BLANK', 'Name the existing blank section before inserting')
             target = dict(path=path, values=values, child=request['child'], quota_anchor=request['quota_anchor'])
+            if first:
+                target.update(first_unit=request['first_unit'], first_model=request['first_model'])
             check = bridge.call('section.check', expected_target=target, timeout=25)
             if check_only:
-                return dict(status='checked', action=check['action_name'], runtime=str(directory), business_dispatches=0)
+                return dict(status='checked', action=check['action_name'], runtime=str(directory),
+                            nested_trial_required=nested,business_dispatches=0)
             bridge.call('section.menu', expected_target=target, timeout=25)
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline:
@@ -122,7 +197,9 @@ def insert_section(state, runtime_root, request, *, check_only=False):
                 action = bridge.call('section.insert', intent, expected_target=target, timeout=25)
                 after = bridge.call('inspect', timeout=25)
                 revised = native.rows(native.table(after, '工程量表达式'))
-                if wrap_existing and has_existing_children:
+                if first:
+                    created = first_result(original, revised)
+                elif wrap_existing and has_existing_children:
                     created = wrapped_section_path(original, revised, path)
                 else:
                     created = insertion_path(original, revised, parent, kind='定' if request['quota_anchor'] else '部')
@@ -163,9 +240,12 @@ def verify_reconciled_insertion(ctx, proof, record, ipc, fresh):
                for items in (original, observed)):
             raise ValueError('Select the whole budget before readback')
         path = request['path']
+        if 'first_model' in request:
+            first_anchor(request, native.table(before, '工程量表达式'))
+            return first_result(original, observed)
         if request.get('wrap_existing') and any(key.startswith(path + '/') for key in original):
             return wrapped_section_path(original, observed, path)
-        return insertion_path(original, observed, path if request['child'] or request['quota_anchor'] else '/0',
+        return insertion_path(original, observed, insertion_parent(request),
                               kind='定' if request['quota_anchor'] else '部')
     except (ValueError, KeyError, TypeError, IndexError) as exc:
         raise native.Rejected('SECTION_RECONCILIATION_EVIDENCE_MISMATCH', str(exc)) from exc

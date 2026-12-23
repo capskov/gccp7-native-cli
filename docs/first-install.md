@@ -1,5 +1,11 @@
 # 新电脑安装与验收
 
+## 新旧版本先做兼容检查
+
+解压 Windows Build ZIP 后，在 PowerShell 先运行 `.\check-compatibility.ps1`，有 Python 3.12 就能查；不需要先装 CLI、Qt、C++ 工具链或 Skill。也可以传 `-GccpRoot` 指定目录，或传 `-Python` 指向已安装的 Python。已装 CLI 的可直接运行 `gccp compatibility`。两种入口都不打开广联达或工程。非默认安装目录用 `gccp compatibility --gccp-root 'D:\Glodon\GCCP\7.0-X64'`，目录应包含 Bin 和 Construction。可在 PowerShell 直接查看 JSON，或用 `gccp compatibility | Out-File -Encoding utf8 gccp-compatibility.json` 保存后自行检查并提交反馈。报告不包含本地绝对路径、工程内容或原始组件哈希。
+
+`component_match_only` 只表示组件匹配，不代表授权、绑定或写入验收；`unsupported_or_incomplete` 和 `components_missing` 不阻止离线查定额或处理已有快照，但不能操作现场工程。
+
 升级后一律用同一个 `gccp` 命令和随包 Skill；先核对 `gccp --version` 与 `gccp doctor`。GPB6/GPB7 走概算，GBQ7 先看 [北京 BJ2021 预算兼容](bj2021-budget-pilot.md)。不要将旧试验目录加入 PATH 或 PYTHONPATH。
 
 从 [GitHub Releases](https://github.com/capskov/gccp7-native-cli/releases/latest) 下载 Windows Build ZIP 和 SHA256SUMS.txt，核对哈希后解压。ZIP 含 CLI、独立查价助手、统一的 GCCP7 Codex 技能和参考文档。安装需要 Windows x64、Python 3.12 x64、已激活的广联达 GCCP7 和 C++ 构建工具。

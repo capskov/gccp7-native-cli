@@ -11,6 +11,27 @@ from gccp_foundation.domain.json_values import digest
 from gccp_foundation.domain.models import SnapshotRef
 
 
+def candidate_snapshot(capture, identity, *, selected=False):
+    """Match one complete native list. A search may publish several partial results."""
+    models = [t for t in capture['tables'] if t['headers'] == ['编码','名称','单位','单价','专业']]
+    if len(models) != 1 or not models[0].get('complete'):
+        return None
+    model = models[0]
+    rows = model['rows']
+    if not model.get('model_id_session_only') or not rows or model.get('root_rows') != len(rows):
+        return None
+    matches = [r for r in rows if tuple(r['values'][i] for i in (0,1,2,4)) == identity]
+    if len(matches) != 1:
+        return None
+    if selected:
+        current = model.get('current') or {}
+        if (current.get('verified') is not True or current.get('model_session_id') != model['model_id_session_only']
+                or current.get('row_path_session_only') != matches[0]['row_path_session_only']
+                or current.get('values') != matches[0]['values']):
+            return None
+    return (model['model_id_session_only'], model.get('widget_id_session_only'), digest(rows))
+
+
 class Cancellation:
     def is_cancelled(self):
         return False
