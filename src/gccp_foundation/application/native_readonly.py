@@ -2,7 +2,8 @@
 from dataclasses import asdict
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import sqlite3
 import uuid
 from zipfile import ZipFile, BadZipFile
 import configparser
@@ -76,28 +77,232 @@ def unique_window(desktop, profile, path):
     return window, proc
 
 
-def check_binding(workcopy, expected_sha256):
-    """Inspect the archive and installed profile without starting a worker or a session."""
+ENTRY_CONTRACT_VERSION = 'gccp.entry-identity.v1'
+
+
+def build_entry_identity(path, sha256, identity, fmt, profile, components, window, proc, session_info):
+    """Build a versioned, cross-verifiable target identity block without touching unrelated windows."""
+    extension = fmt.get('extension') or path.suffix.lower()
+    document_kind = 'budget' if extension == '.gbq7' else 'estimate'
+    sha = sha256.lower()
+    document = dict(
+        workcopy_path=str(path),
+        file_name=path.name,
+        extension=extension,
+        document_kind=document_kind,
+        file_id=identity,
+        sha256=sha,
+        archive_version=fmt.get('archive_version'),
+        file_type=fmt.get('file_type'),
+        region=fmt.get('region'),
+        description=fmt.get('description'),
+    )
+    document_fingerprint = digest(dict(
+        workcopy_path=document['workcopy_path'],
+        file_id=document['file_id'],
+        sha256=document['sha256'],
+        extension=document['extension'],
+        archive_version=document['archive_version'],
+        file_type=document['file_type'],
+        region=document['region'],
+    ))
+    profile_exec = getattr(profile, 'process_executable', None)
+    raw_exec = proc['executable'] if proc and proc.get('executable') else profile_exec
+    # Cross-host fixtures still carry Windows identities. Do not publish the
+    # replay machine's cwd as part of the producer's executable path.
+    executable_path = host_executable = None
+    if isinstance(raw_exec, (str, Path)) and str(raw_exec):
+        win = PureWindowsPath(raw_exec)
+        executable_path = (str(win) if win.is_absolute() and not Path(raw_exec).is_absolute()
+                           else str(Path(raw_exec).resolve()))
+        host_executable = win.name
+    matched_components = len(components) if isinstance(components, (list, tuple, dict, set)) else 0
+    application = dict(
+        profile_id=profile.profile_id,
+        host_executable=host_executable,
+        executable_path=executable_path,
+        matched_components=matched_components,
+        document_kind=document_kind,
+    )
+    window_info = None if window is None else dict(
+        title=window['title'],
+        hwnd=window['hwnd'],
+        pid=window.get('pid', proc['pid'] if proc else None),
+        enabled=bool(window.get('enabled', True)),
+        owner=window.get('owner', 0),
+    )
+    process_info = None if proc is None else dict(
+        pid=proc['pid'],
+        executable_path=proc['executable'],
+        created_filetime=proc['created_filetime'],
+    )
+    session = dict(
+        state_status=session_info['state_status'],
+        project_id=session_info.get('project_id'),
+        session_id=session_info.get('session_id'),
+        bound=bool(session_info.get('bound', False)),
+        consistent=session_info.get('consistent'),
+        provenance=session_info.get('provenance'),
+        budget_unit=session_info.get('budget_unit'),
+    )
+    project_fingerprint = None
+    if window_info is not None and process_info is not None:
+        project_fingerprint = digest(dict(
+            document_fingerprint=document_fingerprint,
+            profile_id=application['profile_id'],
+            executable_path=application['executable_path'],
+            hwnd=window_info['hwnd'],
+            pid=process_info['pid'],
+            created_filetime=process_info['created_filetime'],
+            title=window_info['title'],
+            project_id=session['project_id'],
+            session_id=session['session_id'],
+        ))
+    return dict(
+        application=application,
+        window=window_info,
+        process=process_info,
+        document=document,
+        session=session,
+        document_fingerprint=document_fingerprint,
+        project_fingerprint=project_fingerprint,
+    )
+
+
+def _inspect_ledger_readonly(state, path, identity, profile, window, proc):
+    """Inspect existing ledger binding/session strictly read-only; never create directories or DB files."""
+    if state is None:
+        return dict(state_status='not_checked', project_id=None, session_id=None, bound=False,
+                    consistent=None, provenance=None, budget_unit=None, blocking_reasons=[])
+    db_path = Path(state).resolve() / 'ledger.sqlite3'
+    if not db_path.is_file():
+        return dict(state_status='not_initialized', project_id=None, session_id=None, bound=False,
+                    consistent=None, provenance=None, budget_unit=None, blocking_reasons=[])
+    from gccp_foundation.storage import Ledger
+    try:
+        store = Ledger(state, read_only=True)
+    except sqlite3.DatabaseError as exc:
+        raise Rejected('LEDGER_UNREADABLE', 'Existing state ledger could not be opened read-only') from exc
+    try:
+        store.db.execute('PRAGMA query_only=ON')
+        tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'projects' not in tables:
+            raise Rejected('LEDGER_UNREADABLE', 'Existing state ledger lacks projects table')
+        matches = []
+        for row in store.db.execute('SELECT project_id,file_id,owner,metadata FROM projects'):
+            meta = json.loads(row['metadata'])
+            raw_path = meta.get('workcopy_path')
+            same_path = bool(raw_path) and Path(raw_path).resolve() == path
+            same_file = row['file_id'] == identity
+            if same_path or same_file:
+                matches.append((row, meta, same_path, same_file))
+        if not matches:
+            return dict(state_status='unbound', project_id=None, session_id=None, bound=False,
+                        consistent=None, provenance=None, budget_unit=None, blocking_reasons=[])
+        if len(matches) > 1:
+            raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Multiple conflicting ledger registrations match this workcopy')
+        row, meta, same_path, same_file = matches[0]
+        if not same_path:
+            raise Rejected('PROJECT_IDENTITY_MISMATCH', 'Ledger file identity belongs to a different workcopy path')
+        if not same_file:
+            raise Rejected('WORKCOPY_FILE_REPLACED',
+                           'Workcopy file identity changed since ledger registration; check command-status or recover-autosave')
+        project_id = row['project_id']
+        pending_actions = len(store.load_pending(project_id)) if {'actions', 'jobs'} <= tables else 0
+        active_saves = (
+            store.db.execute('SELECT COUNT(*) FROM native_save_attempts WHERE project_id=? AND resolved=0',
+                             (project_id,)).fetchone()[0]
+            if 'native_save_attempts' in tables else 0
+        )
+        unresolved_commands = (
+            store.db.execute(
+                "SELECT COUNT(*) FROM native_cli_commands WHERE project_id=? AND phase IN ('armed_unknown','batch_progress')",
+                (project_id,),
+            ).fetchone()[0]
+            if 'native_cli_commands' in tables else 0
+        )
+        if meta.get('dirty') or pending_actions or active_saves or unresolved_commands:
+            raise Rejected('PROJECT_NEEDS_RECONCILIATION',
+                           'Ledger has dirty, pending, or unresolved command/save state; reconcile before entry')
+        session = meta.get('session')
+        if not session:
+            return dict(state_status='registered_unbound', project_id=project_id, session_id=None, bound=False,
+                        consistent=None, provenance=meta.get('provenance'), budget_unit=meta.get('budget_unit'),
+                        blocking_reasons=[])
+        if window is None or proc is None:
+            return dict(state_status='session_stale_window_closed', project_id=project_id,
+                        session_id=session.get('session_id'), bound=True, consistent=False,
+                        provenance=meta.get('provenance'), budget_unit=meta.get('budget_unit'),
+                        blocking_reasons=['SESSION_WINDOW_NOT_OPEN'])
+        expected = dict(
+            project_id=project_id,
+            project_file_id=identity,
+            profile_id=profile.profile_id,
+            pid=proc['pid'],
+            created_filetime=proc['created_filetime'],
+            hwnd=window['hwnd'],
+        )
+        if any(session.get(k) != v for k, v in expected.items()) or not session.get('session_id'):
+            raise Rejected('ENTRY_SESSION_MISMATCH',
+                           'Live window, process, or profile differs from ledger session; rebind or reconcile required')
+        return dict(state_status='session_matched', project_id=project_id, session_id=session['session_id'],
+                    bound=True, consistent=True, provenance=meta.get('provenance'),
+                    budget_unit=meta.get('budget_unit'), blocking_reasons=[])
+    except (sqlite3.DatabaseError, json.JSONDecodeError, TypeError) as exc:
+        raise Rejected('LEDGER_UNREADABLE', 'Existing state ledger is corrupt or unreadable') from exc
+    finally:
+        store.close()
+
+
+def check_binding(workcopy, expected_sha256, *, state=None):
+    """Inspect the archive, host, unique window and optional read-only ledger without writes or state creation."""
     path = workcopy.resolve(strict=True)
     if path.suffix.lower() not in ('.gpb7','.gbq7') or not re.fullmatch(r'[0-9a-fA-F]{64}',expected_sha256):
         raise Rejected('BIND_INPUT_INVALID','Expected GPB7 or GBQ7 and its SHA256')
     if file_sha256(path)!=expected_sha256.lower():
         raise Rejected('READ_FILE_CHANGED','Reviewed SHA256 mismatch')
+    identity = file_identity(path)
     fmt = document_format(path)
     budget = fmt['extension']=='.gbq7'
     profile = RuntimeProfile.load(profile_path(BUDGET_PROFILE,allow_budget=True) if budget else profile_path())
     components = profile.verify()
     desktop = WindowsDesktop()
     window_status = 'not_open'
+    window = proc = None
     if any(exact_project_window(w,path) for w in desktop.windows()):
-        unique_window(desktop,profile,path)
+        window, proc = unique_window(desktop,profile,path)
+        if (not window.get('title') or not window.get('hwnd') or not proc.get('pid')
+                or not proc.get('created_filetime') or not proc.get('executable')):
+            raise Rejected('READ_IDENTITY_INCOMPLETE', 'Target window or process lacks required identity fields')
         window_status = 'matched'
-    if file_sha256(path)!=expected_sha256.lower():
+    session_info = _inspect_ledger_readonly(state, path, identity, profile, window, proc)
+    if file_sha256(path)!=expected_sha256.lower() or file_identity(path)!=identity:
         raise Rejected('READ_FILE_CHANGED','File changed during preflight')
+    if window is not None:
+        window_after, proc_after = unique_window(desktop, profile, path)
+        if (window_after != window or proc_after['pid'] != proc['pid']
+                or proc_after['created_filetime'] != proc['created_filetime']):
+            raise Rejected('READ_IDENTITY_CHANGED', 'Window or process changed during preflight')
+    target_identity = build_entry_identity(
+        path, expected_sha256, identity, fmt, profile, components, window, proc, session_info,
+    )
+    matched = window_status == 'matched'
+    bound_session_verified = matched and session_info['state_status'] == 'session_matched'
+    if not matched:
+        entry_state = 'window_not_open'
+        blocking_reasons = ['WINDOW_NOT_OPEN'] + list(session_info['blocking_reasons'])
+    else:
+        entry_state = 'ready_bound' if bound_session_verified else 'ready_unbound'
+        blocking_reasons = []
     return dict(status='checked',archive_version=fmt['archive_version'],file_type=fmt['file_type'],
                 sha256=expected_sha256.lower(),profile=profile.profile_id,host=Path(profile.process_executable).name,
                 matched_components=len(components),window=window_status,license='not_checked',
-                business_dispatches=0,write_ready=False)
+                business_dispatches=0,write_ready=False,
+                entry_contract_version=ENTRY_CONTRACT_VERSION,
+                check_only=True,read_only=True,save_dispatches=0,authorizes_actions=False,
+                entry_state=entry_state,identity_verified=matched,readonly_entry_ready=matched,
+                bound_session_verified=bound_session_verified,blocking_reasons=blocking_reasons,
+                target_identity=target_identity)
 
 
 def checked_budget(capture, unit):
@@ -257,7 +462,7 @@ def validate_unit_paths(paths):
 
 def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=None, ribbon=None,
               unit_budget=None, unit_budgets=None, session=None, compare_units=None, estimate_review=False,
-              recheck_estimate=None):
+              recheck_estimate=None, fee_transfer_review=False):
     started = perf_counter_ns()
     previous = started
     timing = {}
@@ -271,7 +476,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expected_sha256):
         raise Rejected('DISK_DIGEST_INVALID', 'Expected SHA256 must contain 64 hex characters')
     targets = (unit_path, tab, ribbon, unit_budget, unit_budgets, session, compare_units, recheck_estimate)
-    if sum(x is not None for x in targets) + int(estimate_review) > 1:
+    if sum(x is not None for x in targets) + int(estimate_review) + int(fee_transfer_review) > 1:
         raise Rejected('READ_NAVIGATION_AMBIGUOUS', 'Select one navigation target per observed step')
     if unit_budget is not None or unit_budgets is not None:
         validate_unit_paths(unit_budgets if unit_budgets is not None else [unit_budget])
@@ -291,7 +496,7 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
         raise Rejected('READ_FILE_CHANGED', 'Reviewed SHA256 mismatch')
     fmt = document_format(path)
     is_budget = path.suffix.lower() == '.gbq7'
-    if is_budget and (estimate_review or recheck_estimate is not None or session is not None
+    if is_budget and (estimate_review or fee_transfer_review or recheck_estimate is not None or session is not None
                       or unit_budgets is not None or compare_units is not None):
         raise Rejected('BUDGET_READ_SCOPE', 'GBQ7 supports a verified single-unit read, not estimate review or batch sessions')
     profile_file = profile_path(BUDGET_PROFILE, allow_budget=True) if is_budget else profile_path()
@@ -363,12 +568,38 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
         return session(verify_host, observe, bridge.records, dict(document=str(path), file_id=identity,
                        sha256=expected_sha256.lower(), profile=profile.profile_id, session_id=ctx.session_id,
                        write=False, runtime=str(directory), setup_ms=round((previous-started)/1_000_000)), session_review)
-    if estimate_review or prior:
+    if estimate_review or prior or fee_transfer_review:
+        if fee_transfer_review:
+            from .native_estimate_review import scope, require
+            from .native_fee_capture import collect
+            require(fmt['region']=='BeiJing' and fmt['file_type']=='1000'
+                    and fmt['archive_version']=='7.5000.2.4','Unsupported project fee read profile')
+            paths = scope(observe(None)['capture'])
+            from .native_fee_capture import supported_scope
+            supported_scope(paths,fmt)
         payload = estimate(prior)
+        if fee_transfer_review:
+            payload['fee_capture'] = collect(bridge,observe,verify_host,ctx,fmt,payload)
+            stage('fee_capture')
         stage('estimate_reconciliation')
         capabilities = dict(read=True, estimate_review=True, write=False)
     elif unit_budgets is None:
         payload = observe(unit_budget)
+        if tab == '措施项目' or (not tab and any(t.get('current') and t.get('text')=='措施项目'
+                for t in payload['capture'].get('navigation_inventory',{}).get('tabs',[]))):
+            from .native_fee_capture import measure_context
+            try:
+                payload['measure_context'] = measure_context(payload['capture'])
+            except (Rejected, KeyError, TypeError, ValueError, IndexError, ArithmeticError):
+                payload['measure_context'] = dict(status='unsupported_view',authorizes_insert=False)
+        if tab == '概算汇总':
+            from .native_investment_review import investment_summary
+            try:
+                payload['investment_review'] = investment_summary(payload['capture'], fmt)
+            except (Rejected, KeyError, TypeError, ValueError, IndexError, ArithmeticError):
+                # Preserve the raw read even on an unknown layout, never certify the values.
+                payload['investment_review'] = dict(summary_numeric_match=False, write=False,
+                                                    status='unsupported_summary')
         schemas = payload['live_context']['schemas']
         capabilities = dict(read=True, table_count=len(schemas), budget=any('工程量表达式' in h for h in schemas),
                             navigate=['exact tree path', 'unique tab text', 'pinned ribbon page title'], write=False,
@@ -390,7 +621,13 @@ def read_open(workcopy, expected_sha256, runtime_root, *, unit_path=None, tab=No
         payload = dict(budgets=budgets, unit_count=len(budgets))
         capabilities = dict(read=True, budget=True, write=False)
     timing['total'] = round((previous - started) / 1_000_000, 2)
+    target_identity = build_entry_identity(
+        path, expected_sha256, identity, fmt, profile, components, window, proc,
+        dict(state_status='ephemeral_readonly', project_id=ctx.project_id, session_id=ctx.session_id,
+             bound=False, consistent=True, provenance='read_open', budget_unit=None),
+    )
     return dict(document=str(path), sha256=expected_sha256.lower(), file_id=identity, format=fmt,
                 host=dict(executable=proc['executable'], profile=profile.profile_id, components=components),
                 capabilities=capabilities, ipc_records=bridge.records, timing_ms=timing, business_dispatches=0,
+                entry_contract_version=ENTRY_CONTRACT_VERSION, target_identity=target_identity,
                 **payload)

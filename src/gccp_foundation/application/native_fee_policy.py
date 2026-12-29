@@ -22,23 +22,29 @@ def require(ok,msg):
     if not ok:raise Rejected('FEE_POLICY_SCOPE',msg)
 
 def policy_rows(frame):
-    require(frame.get('status')=='observed' and frame.get('callback_on_app_thread') is True
+    require(isinstance(frame,dict) and frame.get('status')=='observed' and frame.get('callback_on_app_thread') is True
             and frame.get('business_dispatches')==0 and not frame.get('active_menu_actions'),'Original zero-dispatch observation required')
     rows=flat(frame,[HEADERS]);require(len(rows)==1,'Require one exact fee policy row')
     return rows
 
 def verify_policy(before,after,request):
     a,b=policy_rows(before)[0],policy_rows(after)[0]
-    col=HEADERS.index(request['field'])
-    require(col>=7 and a[:3]==request['policy_identity'] and b[:3]==request['policy_identity'],'Fee policy row identity changed')
+    field=request.get('field')
+    require(field in HEADERS[7:],'Provide one verified policy rate field')
+    col=HEADERS.index(field)
+    require(a[:3]==request.get('policy_identity') and b[:3]==request.get('policy_identity'),'Fee policy row identity changed')
     require(rate(a[col])==rate(request['expected']) and rate(b[col])==rate(request['value']),'Fee policy rate differs')
+    require(rate(b[col])>rate(a[col]),'Only upward changes of verified policy rates are enabled')
     require(a[:col]+a[col+1:]==b[:col]+b[col+1:],'An unrelated fee policy column changed')
     require(before.get('pid')==after.get('pid') and before.get('created_filetime')==after.get('created_filetime'),'Original session changed')
-    return dict(field=request['field'],old_rate=a[col],new_rate=b[col],policy_identity=b[:3],
+    return dict(field=field,old_rate=a[col],new_rate=b[col],policy_identity=b[:3],
                 measures_followup_required=True)
 
 def edit_policy(state,runtime_root,request,*,check_only=False):
-    require(request['field'] in HEADERS[7:] and len(request['policy_identity'])==3,'Provide exact policy row and one field')
+    require(request.get('field') in HEADERS[7:] and isinstance(request.get('policy_identity'),list)
+            and len(request['policy_identity'])==3,'Provide exact policy row and one field')
+    require(isinstance(request.get('trial_sha256'),str) and bool(request['trial_sha256']),
+            'Use a reviewed test file for the fee policy trial')
     require(rate(request['value'])>rate(request['expected']),'Only upward changes of verified policy rates are enabled')
     validate_unit_paths([request['unit']]); command=request['command_id'];pid=request['project_id']
     require(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',command),'Unique command ID required')

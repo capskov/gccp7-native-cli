@@ -227,7 +227,14 @@ def plan_prices(rows, construction, association, *, tax_basis, aliases=(), marke
     unchanged = 0
     for row in rows:
         target = tuple(row[:5])
-        if not target[0] or Decimal(row[5] or '0') <= 0 or Decimal(row[6] or '0') != 0 or row[9] != 'false':
+        try:
+            qty = Decimal((row[5] or '0').replace(',', ''))
+            cur_price = Decimal((row[6] or '0').replace(',', ''))
+        except (InvalidOperation, AttributeError):
+            unchanged += 1
+            continue
+        if (not target[0] or not qty.is_finite() or qty <= 0 or not cur_price.is_finite() or cur_price != 0
+                or row[9] != 'false' or (len(row) > 10 and row[10] != 'true')):
             unchanged += 1
             continue
         exact = match_key(*target[2:5])

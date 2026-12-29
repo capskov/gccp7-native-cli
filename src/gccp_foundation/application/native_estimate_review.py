@@ -74,10 +74,49 @@ def scope(frame):
     return [first] + [p for p in units if p != first]
 
 
-def check_view(frame, path, tab):
+def _active_view(frame, path, tab):
     verify_selected_unit(frame, path)
     selected = [item for item in frame['navigation_inventory']['tabs'] if item['text'] == tab]
     require(len(selected) == 1 and selected[0]['enabled'] and selected[0]['current'], 'Expected active tab ' + tab)
+
+
+def _expand_resource_filter(frame, path, bridge, ctx, observe, verify_host, reserve):
+    """Only recover a unique standard child filter, never a wrong unit or ambiguous snapshot."""
+    _active_view(frame, path, '人材机汇总')
+    root = ['所有人材机']
+    trees = [tree for tree in frame['navigation_inventory']['trees']
+             if any(row['path'] == root for row in tree['rows'])]
+    if len(trees) != 1 or not trees[0].get('complete'):
+        return frame, None  # check_view will reject the incomplete/ambiguous view
+    rows = trees[0]['rows']
+    current = [r['path'] for r in rows if r['current']]
+    if len(current) != 1 or current[0] == root:
+        return frame, None
+    child = current[0]
+    require(len(child) == 2 and child[:1] == root and child[1] in
+            ('人工表', '材料表', '机械表', '设备表', '主材表')
+            and sum(r['path'] == root for r in rows) == 1, 'Unknown resource filter')
+    verify_selected_unit(frame, child)
+    if len(bridge.records) + 2 + reserve > 48:
+        raise Rejected('READ_SESSION_LIMIT', 'No room for a full resource readback and budget restoration')
+    verify_host()
+    nav = bridge.call('read.navigate', expected_target=dict(unit_path=root, tab='', ribbon=''))
+    def safe(record):
+        return (record.get('status') == 'observed' and record.get('pid') == ctx.pid
+                and record.get('created_filetime') == ctx.created_filetime
+                and record.get('callback_on_app_thread') is True and record.get('business_dispatches') == 0
+                and not record.get('active_menu_actions'))
+    require(safe(nav) and nav.get('application_selection_changed') is True
+            and nav.get('selected_path') == root, 'Resource filter navigation not verified')
+    fresh = observe(None)['capture']
+    verify_host()
+    require(safe(fresh), 'Unsafe resource readback')
+    check_view(fresh, path, '人材机汇总')
+    return fresh, child
+
+
+def check_view(frame, path, tab):
+    _active_view(frame, path, tab)
     if tab == '人材机汇总':
         verify_selected_unit(frame, ['所有人材机'])
         filters = [t for t in frame['navigation_inventory']['trees']
@@ -367,6 +406,12 @@ def review(bridge, observe, verify_host, ctx, overview, previous=None):
             frame = observe(None)['capture']
         reads.append(dict(path=path, tab=tab, readback='inline_match' if inline else 'independent'))
         require(frame.get('status') == 'observed' and not frame.get('active_menu_actions'), 'Invalid readback')
+        if tab == '人材机汇总':
+            # Two calls per remaining visit plus four reserved for final restoration.
+            reserve = 2 * (3 * len(paths) - len(reads)) + 4
+            frame, child = _expand_resource_filter(frame, path, bridge, ctx, observe, verify_host, reserve)
+            if child:
+                reads[-1].update(filter_before=child, readback='independent')
         check_view(frame, path, tab)
         return frame
 
@@ -388,8 +433,15 @@ def review(bridge, observe, verify_host, ctx, overview, previous=None):
     from .native_estimate_report import assess, cost_changes
     from .native_estimate_prices import price_scope
     current = dict(observations=units,parent=parent,review=result)
+    # Compatibility: retain legacy checks and their strict flags, expose the two scopes separately.
+    scopes = dict(parent_path=paths[0][:-1], parent_construction=result['project_amount'],
+                  archive_investment=result['archive_amount'], root_observed=False,
+                  parent_rows_match=not any(r['discrepancies'] for r in result['units']) and
+                  not any(r['field']!='ProjectAmount' for r in result['totals_discrepancies']),
+                  unallocated_delta=str(archive_total-money(result['project_amount'])),
+                  root_review_required=True)
     return dict(review=result, observations=units, parent=parent, restored_budget=paths[0], reads=reads,
                 assessment=assess(units), price_targets=price_scope(units), budget_view_recreated=changed_identity,
                 write_context_reusable=False,
                 comparison=cost_changes(previous,current) if previous else None,
-                unit_count=len(units), save_dispatches=0)
+                amount_scopes=scopes, unit_count=len(units), save_dispatches=0)

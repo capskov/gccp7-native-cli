@@ -23,6 +23,7 @@ For example, do this for this SKILL.md first if its headings are unreadable.
 ## 先守住执行范围
 
 - 确认授权的工程、单位工程、预算书、目标分部和当前行。未要求业务写入时保持只读；实机验证只使用授权测试工程。首次执行先核对 `gccp --version`、`gccp doctor` 和实际命令帮助；安装路径优先查同级 `references/local-installation.md`（如有）。不同版本或不明确的能力不猜。
+- 真实任务入口或概算/预算对照前，优先用单次只读 `gccp bind --check-only` 核验版本化入口身份（`entry_contract_version="gccp.entry-identity.v1"`）：必须同时核对 `identity_verified=true`、`readonly_entry_ready=true`、`authorizes_actions=false`、`write_ready=false`、`blocking_reasons=[]` 以及 `target_identity` 中的精确窗口标题/HWND、PID、`created_filetime`、`document_fingerprint`、`project_fingerprint` 与会话关联；仅凭 `bound=true` 或 `window=open` 不得判为就绪，也不得在身份不全、错宿主、歧义、未决命令或账本漂移时继续读取无关窗口或放行动作。
 - 写入沿用绑定身份、运行目录和账本，每个动作保留原命令号及前后读回。对象不唯一、现场不符或结果未知时停止当前写入，按诊断核对；不绕过保护、不重发。保存与写入分开，以实际回执为准。
 - 填量、改含量、改价是不同字段。填量前查数量规则；不能把定额显示量当作自然量传入。在用户明确限定使用 CLI 的任务中，工程修改只走已验证原生 CLI，缺少写入或保存能力时指出具体缺口并保留现场。独立兼容研究、研发探索或用户允许其他手段的工作，不强制使用 CLI，可采用合法且已授权的其他工具。不得把未核验的试验宣称为生产写入。
 

@@ -1,0 +1,179 @@
+#include <QComboBox>
+#include <QLineEdit>
+#include <QAbstractButton>
+#include <QTimer>
+
+// GPB7 trial only. Use the existing detail frame and the official supplement
+// form. No replacement, blank-row insertion, direct model write or save.
+static QWidget *mainDialog() {
+    QWidget *result=nullptr;
+    for (auto w:QApplication::topLevelWidgets()) {
+        if (!w->isVisible() || !w->isModal()) continue;
+        if (result || w->windowTitle()!="补充人材机" || w->objectName()!="BorderFrame"
+                || !w->inherits("GBQCustomTitleDialog")) return nullptr;
+        result=w;
+    }
+    return result && result==QApplication::activeModalWidget() ? result : nullptr;
+}
+
+template<class T> static T *control(QWidget *dialog, const QString &name) {
+    auto hits=dialog->findChildren<T*>(name);
+    if(hits.size()!=1 || !hits[0]->isVisible() || !hits[0]->isEnabled())return nullptr;
+    return hits[0];
+}
+
+static bool pinnedMain(const QJsonObject &target) {
+    using Getter=QAbstractItemModel* (__fastcall *)(const void*);
+    auto module=GetModuleHandleW(L"GLDTableView.dll");
+    auto getter=reinterpret_cast<Getter>(GetProcAddress(module,"?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ"));
+    auto current=GetProcAddress(module,"?currentIndex@GlodonAbstractItemView@@QEBA?AVQModelIndex@@XZ");
+    if (!getter || !current) return false;
+    QSet<QString> seen;
+    for(auto w:QApplication::allWidgets()) {
+        if (!w->isVisible()) continue;
+        auto v=w->qt_metacast("GlodonAbstractItemView");
+        auto model=v ? getter(v) : nullptr;
+        if(!model || model->thread()!=qApp->thread())continue;
+        auto id=QString::number(quintptr(model));
+        for (auto label:QStringList{"budget","resource"}) {
+            auto expected=target[label].toObject();
+            if(id!=expected["model"].toString() || seen.contains(id))continue;
+            auto actual=currentIndexEvidence(model,readPinnedCurrentIndex(v,reinterpret_cast<const void*>(current)));
+            if(!actual["verified"].toBool() || actual["row_path_session_only"]!=expected["path"]
+                    || actual["values"]!=expected["row"] || model->columnCount()!=13) return false;
+            if(label=="resource"){
+                auto rows=target["details"].toArray();
+                if(model->rowCount()!=rows.size())return false;
+                for(int i=0;i<rows.size();i++){
+                    auto row=rows[i].toArray();
+                    if(row.size()!=13)return false;
+                    for(int c=0;c<13;c++)if(model->index(i,c).data().toString()!=row[c].toString())return false;
+                }
+            }
+            seen.insert(id);
+        }
+    }
+    return seen.size()==2;
+}
+
+static QAction *mainAction() {
+    QSet<QAction*> actions;
+    for(auto w:QApplication::allWidgets())if(w->isVisible() && w->inherits("GBQLMMDetailGridFrame"))
+        for(auto a:w->actions())if(a->objectName()=="GPS_NewRes" && a->text()=="补充人材机"
+                && a->isVisible() && a->isEnabled() && a->thread()==qApp->thread()) actions.insert(a);
+    return actions.size()==1 ? *actions.begin() : nullptr;
+}
+
+static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &error) {
+    const auto op=req["operation"].toString();
+    const auto target=req["expected_target"].toObject();
+    auto dialog=mainDialog();
+    out["main_dialog"]=bool(dialog);
+    out["other_modal"]=bool(QApplication::activeModalWidget() && !dialog);
+    if(op=="inspect")return true;
+    if(QApplication::activePopupWidget() || !pinnedMain(target)){
+        error="main_target_changed";return false;
+    }
+    if(op=="append.check" || op=="append.open"){
+        auto action=mainAction();
+        if(!action || QApplication::activeModalWidget()){
+            error="main_action_not_unique";return false;
+        }
+        out["action"]=action->objectName();
+        if(op=="append.open"){
+            const QPointer<QAction> pinned(action);
+            QTimer::singleShot(0,action,[pinned,target](){
+                if(pinned && !QApplication::activeModalWidget() && !QApplication::activePopupWidget()
+                        && pinnedMain(target) && mainAction()==pinned.data())pinned->trigger();
+            });
+        }
+        return true;
+    }
+    if(!dialog || (op!="append.fill" && op!="append.commit")){
+        error="main_dialog_not_unique";return false;
+    }
+    auto category=control<QComboBox>(dialog,"m_pCmbResType");
+    auto unit=control<QComboBox>(dialog,"m_pCmbUnit");
+    auto insert=control<QAbstractButton>(dialog,"m_pBtnInsert");
+    auto replace=control<QAbstractButton>(dialog,"m_pBtnReplace");
+    if(!category || !unit || !insert || !replace || insert==replace || insert->text()!="插入"
+            || replace->text()!="替换" || !unit->isEditable()){
+        error="main_controls_not_unique";return false;
+    }
+    QMap<QString,QString> names{{"code","m_pEdtCode"},{"name","m_pEdtName"},{"spec","m_pEdtSpec"},
+                                {"price","m_pEdtRate"},{"usage","m_pEdtUsage"}};
+    QMap<QString,QLineEdit*> fields;
+    for(auto key:names.keys()){
+        auto edit=control<QLineEdit>(dialog,names[key]);
+        if(!edit || edit->isReadOnly()){error="main_field_unavailable_"+key;return false;}
+        fields[key]=edit;
+    }
+    auto values=target["material"].toObject();
+    if(op=="append.fill"){
+        auto parent=target["budget"].toObject()["row"].toArray();
+        bool inherited=category->currentText()=="主材" && fields["code"]->text().startsWith("补充主材")
+                && fields["name"]->text()==parent[2].toString() && unit->currentText()==parent[3].toString();
+        const bool blank=target["blank_main"].toBool(false);
+        const bool pristine=category->currentText()=="普通材料" && fields["code"]->text().startsWith("补充材料")
+                && fields["name"]->text().isEmpty() && unit->currentText().isEmpty();
+        if(!(blank ? pristine : inherited) || !fields["spec"]->text().isEmpty()
+                || fields["price"]->text()!="0" || fields["usage"]->text()!="1"){
+            error="main_nonempty_form";return false;
+        }
+        out["initial_type"]=category->currentText();
+        int index=-1;
+        for(int i=0;i<category->count();i++)if(category->itemText(i)=="主材"){
+            if(index!=-1){error="duplicate_main_category";return false;}
+            index=i;
+        }
+        if(index<0){error="missing_main_category";return false;}
+        if(blank){
+            const auto start=fields["code"]->text();
+            const auto digits=start.mid(QString("补充材料").size());
+            if(digits.isEmpty()){error="main_initial_code";return false;}
+            for(auto c:digits)if(c<'0' || c>'9'){error="main_initial_code";return false;}
+            out["initial_code"]=start;
+            out["blank_verified"]=true;
+            QPointer<QComboBox> pinned(category);
+            category->setCurrentIndex(index);
+            if(!pinned || mainDialog()!=dialog || !pinnedMain(target)){error="main_dialog_changed";return false;}
+            category->activated(index);
+            if(!pinned || mainDialog()!=dialog || !pinnedMain(target)
+                    || category->currentText()!="主材" || control<QComboBox>(dialog,"m_pCmbUnit")!=unit){
+                error="main_activation_failed";return false;
+            }
+            for(auto key:names.keys())if(control<QLineEdit>(dialog,names[key])!=fields[key]){
+                error="main_controls_changed";return false;
+            }
+            if(fields["name"]->text()!=parent[2].toString() || !fields["spec"]->text().isEmpty()
+                    || unit->currentText()!=parent[3].toString() || fields["price"]->text()!="0" || fields["usage"]->text()!="1"){
+                error="main_category_side_effect";return false;
+            }
+            out["main_confirmed"]=true;
+        }
+        if(category->currentIndex()!=index){error="main_category_not_selected";return false;}
+        if(!fields["code"]->text().startsWith("补充主材")){error="main_category_not_applied";return false;}
+        out["generated_code"]=fields["code"]->text();
+        out["activated_index"]=index;
+        unit->setEditText(values["unit"].toString());
+        for(auto key:names.keys())fields[key]->setText(values[key].toString());
+    }
+    QJsonObject actual{{"unit",unit->currentText()}};
+    for(auto key:names.keys()){
+        actual[key]=fields[key]->text();
+        if(!fields[key]->hasAcceptableInput()){error="main_input_invalid_"+key;return false;}
+    }
+    out["fields"]=actual;
+    out["category"]=category->currentText();
+    out["button"]=insert->objectName();
+    if(actual!=values || category->currentText()!="主材" || mainDialog()!=dialog
+            || !pinnedMain(target)){error="main_values_changed";return false;}
+    if(op=="append.fill")return true;
+    static bool submitted=false;
+    if(submitted){error="already_dispatched";return false;}
+    if(!prepareStage(req,"main-insert",error))return false;
+    submitted=true;
+    out["business_dispatches"]=1;
+    insert->click();
+    return true;
+}

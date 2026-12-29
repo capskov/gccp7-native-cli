@@ -8,11 +8,12 @@ import sqlite3
 import time
 import uuid
 
+from .native_batch_tx import cas_update_command
 from .native_bootstrap import budget_rows_sha256
 from .native_build import profile_path
 from .native_cli import Rejected, digest, encoded, initialize_commands
 from .native_delete import save_result
-from .native_material_edit import (batch_quantity_dispatch, build_material_bridge, verify_batch_amounts,
+from .native_material_edit import (_parse_decimal, batch_quantity_dispatch, build_material_bridge, verify_batch_amounts,
                                    verify_quantity_readback)
 from .native_runtime import displayed_quantity, normalize_quantity
 from .native_worker_support import Ledger, RuntimeProfile, SessionManager, WindowsDesktop, execution_lock, rows, table
@@ -75,13 +76,13 @@ def review_items(snapshot, request):
         if (not old or not parent or parent[1] != '部' or old[1] not in ('定', '换')
                 or old[0] != item['quota_code'] or not old[2] or not old[3] or old[4] != item['expected']
                 or normalize_quantity(old[4]) == value
-                or Decimal(old[6]) != Decimal(displayed_quantity(old[3], old[4]))):
+                or _parse_decimal(old[6]) != Decimal(displayed_quantity(old[3], old[4]))):
             raise Rejected('QUOTA_TARGET_MISMATCH', f'Item {index} differs or does not change the reviewed quota')
         displayed_quantity(old[3], value)  # Reject unsupported scales before the first dispatch.
         verify_batch_amounts(original, path)
         ancestor = path.rsplit('/', 1)[0]
         while ancestor:
-            if not Decimal(original[ancestor]['values'][8]).is_finite():
+            if not _parse_decimal(original[ancestor]['values'][8]).is_finite():
                 raise Rejected('QUANTITY_AMOUNT_MISMATCH', 'Ancestor amount required')
             ancestor = ancestor.rsplit('/', 1)[0]
         targets.append(dict(path=path, material=old, quota=parent, column=4, value=value))
@@ -96,7 +97,7 @@ def observed_rows(capture, ctx, reviewed, *, post_edit=False):
     return rows(budget)
 
 
-def record_progress(store, batch, signature, child, phase):
+def record_progress(store, batch, signature, child, phase, *, expected_parent_result=None, expected_child_result=None):
     """Commit parent progress and the active child's transition together, including the final row."""
     now = time.time_ns() // 1_000_000
     with store._transaction():
@@ -106,22 +107,23 @@ def record_progress(store, batch, signature, child, phase):
                              (request['command_id'], batch['project_id'], digest(request), phase,
                               encoded(child['result']), now))
         else:
-            changed = store.db.execute("UPDATE native_cli_commands SET result=?,phase=? "
-                                       "WHERE command_id=? AND phase='armed_unknown'",
-                                       (encoded(child['result']), phase, child['request']['command_id']))
-            if changed.rowcount != 1:
-                raise Rejected('COMMAND_CHANGED', 'Quantity step no longer pending')
+            cas_update_command(
+                store, child['request']['command_id'], expected_phase='armed_unknown', new_phase=phase,
+                new_result=child['result'], expected_result=expected_child_result, project_id=batch['project_id'],
+                error_code='COMMAND_CHANGED', message='Quantity step no longer pending or changed concurrently',
+            )
         complete = len(batch['verified']) == batch['count']
         parent_phase = 'readback_verified' if complete else 'batch_progress'
         if not batch['verified'] and phase == 'armed_unknown':
             store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
                              (batch['command_id'], batch['project_id'], signature, parent_phase, encoded(batch), now))
         else:
-            changed = store.db.execute("UPDATE native_cli_commands SET result=?,phase=? "
-                                       "WHERE command_id=? AND phase='batch_progress' AND request_digest=?",
-                                       (encoded(batch), parent_phase, batch['command_id'], signature))
-            if changed.rowcount != 1:
-                raise Rejected('COMMAND_CHANGED', 'Quantity batch changed during execution')
+            cas_update_command(
+                store, batch['command_id'], expected_phase='batch_progress', new_phase=parent_phase,
+                new_result=batch, expected_result=expected_parent_result, request_digest=signature,
+                project_id=batch['project_id'], error_code='COMMAND_CHANGED',
+                message='Quantity batch changed concurrently during execution',
+            )
 
 
 def quantity_batch(state, runtime_root, project_id, command_id, snapshot, request, expected_sha256, *,
@@ -271,7 +273,7 @@ def quantity_batch(state, runtime_root, project_id, command_id, snapshot, reques
             return batch
 
 
-def reconcile_batch_step(store, ctx, result, pre, dispatch, after, actual):
+def reconcile_batch_step(store, ctx, result, pre, dispatch, after, actual, *, expected_child_result=None):
     """Promote the active row and its parent together, without dispatching the next row."""
     req = pre['request']
     key = req['batch_id']
@@ -327,7 +329,62 @@ def reconcile_batch_step(store, ctx, result, pre, dispatch, after, actual):
     if i+1 == parent['count']:
         parent.update(status='native_quantity_batch_verified_not_saved', business_dispatches=i+1,
                       budget_sha256=current_hash, evidence_id=evidence, elapsed_ms=None)
-    record_progress(store, parent, signature, dict(request=req, result=result), 'readback_verified')
+    record_progress(
+        store, parent, signature, dict(request=req, result=result), 'readback_verified',
+        expected_parent_result=row['result'], expected_child_result=expected_child_result,
+    )
+    return result
+
+
+def reconcile_batch_no_dispatch(store, ctx, result, pre, dispatch, after, *, expected_child_result=None):
+    """Close a blocked pre-write batch step as no_dispatch_verified and clear the active lock."""
+    req = pre['request']
+    key = req['batch_id']
+    row = store.db.execute("SELECT * FROM native_cli_commands WHERE command_id=? AND project_id=? "
+                           "AND phase='batch_progress'", (key, ctx.project_id)).fetchone()
+    if not row:
+        raise Rejected('QUANTITY_RECONCILE_INVALID', 'Original incomplete batch required')
+    parent = json.loads(row['result'])
+    raw = store.read_evidence(pre['plan_evidence_id'], ctx.project_id)
+    plan = raw['data']
+    i = len(parent['verified'])
+    budget = budget_snapshot(after)
+    original = pre['capture']
+    observed_rows(original, ctx, budget, post_edit=original.get('business_dispatches') == 1)
+    observed_rows(after, ctx, budget)
+    projected = plan.get('projection')
+    extra = dict(projection_sha256=digest(projected)) if projected is not None else {}
+    signature = digest(dict(operation='quota-quantity-batch', project_id=ctx.project_id, request=plan['request'],
+                            disk=plan['disk'], budget=plan['reviewed_sha256'], model=budget['model_id_session_only'],
+                            widget=budget['widget_id_session_only'], pid=ctx.pid, birth=ctx.created_filetime, **extra))
+    if (row['request_digest'] != signature or raw['kind'] != 'quantity_batch_review'
+            or raw['session_id'] != ctx.session_id or parent['plan_evidence_id'] != pre['plan_evidence_id']
+            or parent['command_id'] != key or plan['command_id'] != key or result['batch_id'] != key
+            or parent['project_id'] != ctx.project_id or parent['runtime'] != result['runtime']
+            or parent['child_ids'] != plan['child_ids'] or parent['count'] != len(plan['plan'])
+            or i >= parent['count'] or parent['active_command_id'] != req['command_id']
+            or parent['child_ids'][i] != req['command_id'] or plan['plan'][i]['intent'] != pre['intent_id']
+            or parent.get('projection_sha256') != extra.get('projection_sha256')):
+        raise Rejected('QUANTITY_RECONCILE_INVALID', 'Batch signature, position or evidence changed')
+    if i:
+        prior = store.read_evidence(parent['verified'][-1]['evidence_id'], ctx.project_id)
+        if prior['session_id'] != ctx.session_id or prior['data']['capture'] != original:
+            raise Rejected('QUANTITY_RECONCILE_INVALID', 'Missing continuous prior budget')
+    elif budget_rows_sha256(original) != plan['reviewed_sha256']:
+        raise Rejected('QUANTITY_RECONCILE_INVALID', 'Initial budget changed')
+    if budget_rows_sha256(after) != budget_rows_sha256(original):
+        raise Rejected('QUANTITY_READBACK_MISMATCH', 'Budget changed despite blocked batch step')
+    evidence = store.put_evidence(ctx.project_id, ctx.session_id, 'native_material_edit_no_dispatch_readback',
+        dict(capture=after, dispatch=dispatch['receipt'], preflight_evidence_id=result['preflight_evidence_id']))
+    result.update(status='native_quota_quantity_no_dispatch_verified', evidence_id=evidence,
+                  target_path=req['path'], business_dispatches=0, readonly_reconciled=True, new_business_dispatches=0)
+    result.pop('error', None)
+    parent['active_command_id'] = None
+    parent['last_stopped_no_dispatch'] = req['command_id']
+    record_progress(
+        store, parent, signature, dict(request=req, result=result), 'no_dispatch_verified',
+        expected_parent_result=row['result'], expected_child_result=expected_child_result,
+    )
     return result
 
 
@@ -372,8 +429,13 @@ def audit_quantity_batch(state, project_id, command_id, snapshot, *, allow_parti
         if partial:
             require(0 < completed < parent['count'] and not store.db.execute(
                 "SELECT 1 FROM native_cli_commands WHERE project_id=? AND phase='armed_unknown'", (project_id,)).fetchone())
-            for key in parent['child_ids'][completed:]:
-                require(not store.db.execute('SELECT 1 FROM native_cli_commands WHERE command_id=?', (key,)).fetchone())
+            for offset, key in enumerate(parent['child_ids'][completed:]):
+                tail = store.db.execute('SELECT project_id, phase FROM native_cli_commands WHERE command_id=?',
+                                        (key,)).fetchone()
+                if offset == 0 and tail is not None:
+                    require(tail['project_id'] == project_id and tail['phase'] == 'no_dispatch_verified')
+                else:
+                    require(tail is None)
         else:
             require(parent.get('status') == 'native_quantity_batch_verified_not_saved'
                     and parent['business_dispatches'] == parent['count'] == completed

@@ -439,7 +439,7 @@ def render_transport(templates, directory, command_id, session, profile, title_p
     substitutions = {
         '__PID__': str(session['pid']), '__BIRTH__': repr(session['created_filetime']),
         '__HWND__': str(session['hwnd']), '__COMMAND_ID__': repr(command_id),
-        '__PROFILE__': repr(str(profile)), '__PROJECT_TITLE_PREFIX__': repr(title_prefix),
+        '__PROFILE__': repr(str(profile)), '__PROJECT_TITLE_PREFIX__': repr(title_prefix.replace(chr(92), '/')),
     }
     for marker, value in substitutions.items():
         client = _replace(client, marker, value)

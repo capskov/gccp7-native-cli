@@ -1,5 +1,6 @@
 #include <QTreeView>
 #include <QSet>
+#include <QMap>
 static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &error) {
     const auto op=req["operation"].toString();
     if(op=="inspect")return true;
@@ -7,6 +8,7 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
         error="fee_view_not_ready"; return false;
     }
     const auto target=req["expected_target"].toObject();
+    const bool expense=target["expense_mode"].toBool();
     auto mod=GetModuleHandleW(L"GLDTableView.dll");
     auto getter=mod?reinterpret_cast<QAbstractItemModel* (__fastcall *)(const void*)>(
         GetProcAddress(mod,"?model@GlodonAbstractItemView@@QEBAPEAVQAbstractItemModel@@XZ")):nullptr;
@@ -14,7 +16,7 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
     QSet<QAbstractItemModel*> models;
     const auto headers=target["headers"].toArray();
     for(auto w:QApplication::allWidgets()){
-        if(!w->isVisible()||!w->inherits("GTPGSPTableView"))continue;
+        if(!w->isVisible()||(!expense&&!w->inherits("GTPGSPTableView")))continue;
         auto v=w->qt_metacast("GlodonAbstractItemView");auto m=v?getter(v):nullptr;
         if(!m||m->thread()!=qApp->thread()||m->columnCount()!=headers.size())continue;
         bool equal=true;
@@ -25,17 +27,6 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
     if(models.size()!=1){error="fee_model_not_unique";return false;}
     auto m=*models.constBegin();
     const auto expected=target["rows"].toArray();
-    if(m->rowCount()!=expected.size()||m->rowCount()<1||m->rowCount()>100){error="fee_row_count_changed";return false;}
-    for(int r=0;r<expected.size();++r){
-        const auto values=expected.at(r).toArray();
-        if(values.size()!=headers.size()){error="fee_snapshot_malformed";return false;}
-        for(int c=0;c<headers.size();++c){
-            auto i=m->index(r,c);
-            if(!i.isValid()||i.data(Qt::DisplayRole).toString()!=values.at(c).toString()){
-                error="fee_reviewed_snapshot_changed";return false;
-            }
-        }
-    }
     const auto positions=target["unit"].toArray();
     int selected=0;
     for(auto w:QApplication::allWidgets()){
@@ -50,6 +41,173 @@ static bool nativeOperation(const QJsonObject &req,QJsonObject &out,QString &err
             --level;idx=parent;
         }
         if(level==0&&!idx.isValid()) ++selected;
+    }
+    if(expense){
+        QStringList schema={"编码","费用代码","名称","单位","计算方式","单价/计算基数","基数说明",
+            "数量/费率(%)","金额","费用类别","是否计算","计价依据","计算过程","备注"};
+        const auto mode=target["project_cell"].toString();
+        if(mode=="equipment-row"){
+            const QStringList layout={"序号","设备名称","规格型号","计量单位","数量","出厂价","运杂费率(%)","市场价","市场价合计","产地","备注"};
+            if(op!="fee.check"||selected!=1||positions.size()!=1||headers!=QJsonArray::fromStringList(layout)||
+               m->rowCount()!=1||m->rowCount(m->index(0,0))!=0||expected.size()!=1){
+                error="equipment_view_changed";return false;
+            }
+            QJsonArray info;
+            const auto values=expected.at(0).toObject()["values"].toArray();
+            for(int c=0;c<11;++c){
+                auto idx=m->index(0,c);
+                if(!idx.isValid()||idx.data().toString()!=values.at(c).toString()){
+                    error="equipment_row_changed";return false;
+                }
+                info.append(QJsonObject{{"column",c},{"editable",bool(idx.flags()&Qt::ItemIsEditable)},
+                    {"enabled",bool(idx.flags()&Qt::ItemIsEnabled)},{"type",int(idx.data(Qt::EditRole).type())}});
+            }
+            out["expense_role"]=info;
+            out["editable"]=false;
+            return true;
+        }
+        const QStringList ledgerModes={"ledger-name","ledger-unit","ledger-quantity","ledger-price"};
+        const bool ledger=ledgerModes.contains(mode);
+        if(ledger)schema=QStringList{"序号","设备名称","规格型号","计量单位","数量","出厂价","运杂费率(%)","市场价","市场价合计","产地","备注"};
+        const bool summary=mode=="reserve"||mode=="equipment";
+        if(summary)schema=QStringList{"序号|序号","费用代号|费用代号","名称|名称","取费基数|取费基数","费率(%)|费率(%)","概算造价|建筑工程费","概算造价|安装工程费","概算造价|设备购置费","概算造价|其他费用","概算造价|金额","技术经济指标|单位","技术经济指标|工程规模","技术经济指标|单方造价","占总投资比例（%）|占总投资比例（%）","费用类别|费用类别","基数说明|基数说明","备注|备注","输出|输出"};
+        const QStringList codes={"J1","J2","J5","L1","A2","C1_1"};
+        const QStringList names={"场地准备及临时设施费","工程保险费","劳动安全卫生评审费","联合试运转费",
+                                 summary?"设备购置费":"租地费用","基本预备费"};
+        const int which=codes.indexOf(target["code"].toString());
+        const int col=target["column"].toInt();
+        const auto value=target["value"].toString();
+        const auto key=target["path"].toString();
+        const bool scope=(ledger&&key=="/0"&&which==-1&&target["trial_sha256"].toString()=="5139645471d67347bf27a404f44db05204c74cc84e7126ddafd58549de1c3b42")
+            ||(mode.isEmpty()&&which>=0&&which<4&&value=="false"&&col==10)
+            ||(which==1&&key=="/0/9/1"&&((mode=="enable"&&col==10&&value=="true")||
+                (mode=="percent"&&col==7&&value=="0.37")))
+            ||(mode=="fixed"&&key=="/0/0/1"&&which==4&&col==8&&value=="1234.56")
+            ||(mode=="reserve"&&key=="/2/0/0"&&which==5&&col==4&&value=="1.25")
+            ||(mode=="equipment"&&key=="/0/1"&&which==4&&col==7&&value=="inspect"&&op=="fee.check");
+        // One-unit reserve trial: prove the single unit in the live model too.
+        // Below we still compare every cell and the arity of every parent.
+        int requiredRows=ledger?1:summary?16:102;
+        if(mode=="reserve"&&expected.size()==15){
+            const auto engineering=m->index(0,0);
+            const auto single=m->index(0,0,engineering);
+            const auto unit=m->index(0,0,single);
+            if(!engineering.isValid()||!single.isValid()||!unit.isValid()||
+               m->rowCount(engineering)!=2||m->rowCount(single)!=1||m->rowCount(unit)!=0||
+               m->index(0,1).data().toString()!="A"||
+               m->index(1,1,engineering).data().toString()!="A2"||
+               m->index(0,2,engineering).data().toString().trimmed().isEmpty()||
+               m->index(0,2,single).data().toString().trimmed().isEmpty()){
+                error="expense_single_unit_layout";return false;
+            }
+            requiredRows=15;
+        }
+        if(!scope||selected!=1||positions.size()!=1||positions[0].toString().isEmpty()||
+           (!ledger&&(which<0||names[which]!=target["name"].toString()))||target["trial_sha256"].toString().size()!=64||
+           headers!=QJsonArray::fromStringList(schema)||expected.size()!=requiredRows||m->rowCount()!=(summary?6:1)||
+           QString::fromLatin1(m->metaObject()->className())!="GLDGridDataSourceModel"){
+            error="expense_trial_scope";return false;
+        }
+        QMap<QString,QModelIndex> paths;
+        QMap<QString,int> counts;
+        int matches=0;
+        QModelIndex cell;
+        for(const auto &item:expected){
+            const auto obj=item.toObject();
+            auto path=obj["path"].toString();
+            const auto fields=obj["values"].toArray();
+            auto parent=path.left(path.lastIndexOf('/'));
+            bool num=false;int n=path.section('/',-1).toInt(&num);
+            if(!num||n<0||n>=102||path!=parent+"/"+QString::number(n)||paths.contains(path)||
+               (!parent.isEmpty()&&!paths.contains(parent))||fields.size()!=schema.size()){
+                error="expense_tree_malformed";return false;
+            }
+            auto idx=m->index(n,0,paths.value(parent));
+            if(!idx.isValid()){error="expense_record_missing";return false;}
+            paths.insert(path,idx);++counts[parent];
+            for(int c=0;c<schema.size();++c){
+                auto i=m->index(n,c,paths.value(parent));
+                if(!i.isValid()||i.data().toString()!=fields[c].toString()){
+                    error="expense_snapshot_changed";return false;
+                }
+            }
+            if(ledger){
+                QStringList expectedRow={"","","","","0","0","0","0","0","","国内设备运杂费率5%"};
+                const QList<int> columns={1,3,4,5};
+                const QStringList inputs={"LC试算设备01","台","2","4000"};
+                const int step=ledgerModes.indexOf(mode);
+                if(path!="/0"||col!=columns[step]||value!=inputs[step]||
+                   target["name"].toString()!="设备购置费"||target["code"].toString()!="SBGZF"){
+                    error="unexpected_ledger_trial";return false;
+                }
+                for(int j=0;j<step;++j)expectedRow[columns[j]]=inputs[j];
+                const bool post=op=="fee.check"&&target["expected"].toString()==value;
+                if(post){
+                    expectedRow[col]=value;
+                    if(step==3){expectedRow[7]="4000";expectedRow[8]="8000";}
+                }
+                if(fields!=QJsonArray::fromStringList(expectedRow)||fields[col].toString()!=target["expected"].toString()){
+                    error="ledger_trial_row_changed";return false;
+                }
+                ++matches;cell=m->index(n,col,paths.value(parent));
+            }else if(fields[1].toString()==codes[which]){
+                ++matches;
+                if(path!=target["path"].toString()||fields[2].toString()!=names[which]||
+                   (which<4&&fields[5].toString()!="JAGCF+SBGZF")||
+                   (which<4&&mode!="percent"&&(fields[7].toString()!="0"||
+                        fields[12].toString()!="(建筑安装工程费+设备购置费)*100%"))||
+                   (mode=="percent"&&fields[10].toString()!="true")||
+                   (mode=="fixed"&&(fields[4].toString()!="手动输入"||fields[10].toString()!="true"))||
+                   (mode=="reserve"&&fields[3].toString().remove(' ')!="A+B")||
+                   fields[col].toString()!=target["expected"].toString()){
+                    error="expense_identity_changed";return false;
+                }
+                cell=m->index(n,col,paths.value(parent));
+            }
+        }
+        for(auto it=paths.cbegin();it!=paths.cend();++it){
+            if(m->rowCount(it.value())!=counts.value(it.key())){error="expense_count_changed";return false;}
+        }
+        if(matches!=1||!cell.isValid()){error="expense_cell_not_unique";return false;}
+        const auto edit=cell.data(Qt::EditRole);
+        const auto flags=cell.flags();
+        out["expense_flags"]=int(flags);
+        out["expense_role"]=QJsonObject{{"type",int(edit.type())},{"value",edit.toString()},
+             {"check",cell.data(Qt::CheckStateRole).toString()}};
+        const bool boolean=col==10;
+        const auto old=target["expected"].toString();
+        bool numeric=false;
+        const double oldNumber=old.toDouble(&numeric);
+        const bool numberType=edit.type()==QVariant::Double||edit.type()==QVariant::String||edit.type()==QVariant::Int;
+        const bool textLedger=ledger&&(col==1||col==3);
+        const bool same=textLedger?(edit.type()==QVariant::String&&edit.toString()==old):boolean?(edit.type()==QVariant::Bool&&edit.toString()==old):
+             (numeric&&numberType&&edit.toDouble(&numeric)==oldNumber&&numeric);
+        const bool editable=(flags&Qt::ItemIsEnabled)&&(flags&Qt::ItemIsEditable)&&same;
+        out["editable"]=editable;
+        if(op=="fee.check")return true;
+        if(!editable||mode=="equipment"||(textLedger?!old.isEmpty():boolean?(old!=(mode=="enable"?"false":"true")):old!="0")){
+            error="expense_selection_not_editable";return false;
+        }
+        static bool cleared=false;
+        if(cleared||!prepareStage(req,"01-before-fee-rate",error))return false;
+        cleared=true;out["business_dispatches"]=1;
+        const QVariant next=textLedger?QVariant(value):boolean?QVariant(mode=="enable"):
+            (edit.type()==QVariant::String?QVariant(value):QVariant(value.toDouble()));
+        const bool accepted=m->setData(cell,next,Qt::EditRole);
+        out["setter_accepted"]=accepted;
+        if(!accepted){error="expense_selection_rejected";return false;}
+        return true;
+    }
+    if(m->rowCount()!=expected.size()||m->rowCount()<1||m->rowCount()>100){error="fee_row_count_changed";return false;}
+    for(int r=0;r<expected.size();++r){
+        const auto values=expected.at(r).toArray();
+        if(values.size()!=headers.size()){error="fee_snapshot_malformed";return false;}
+        for(int c=0;c<headers.size();++c){
+            auto i=m->index(r,c);
+            if(!i.isValid()||i.data(Qt::DisplayRole).toString()!=values.at(c).toString()){
+                error="fee_reviewed_snapshot_changed";return false;
+            }
+        }
     }
     if(positions.size()<2||positions.size()>12||selected!=1){error="fee_exact_unit_changed";return false;}
     const auto row=target["row"].toInt(-1);

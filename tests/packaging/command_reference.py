@@ -37,6 +37,19 @@ def render(original):
     return '\n\n'.join(pages) + '\n', len(help_text)
 
 
+def comparable_help(document):
+    """Ignore only wrapping/indentation inside generated argparse help fences.
+
+    Python minor versions format usage differently with identical argument tokens.
+    Preserve all headers, notes, fence boundaries and token order.
+    """
+    return re.sub(
+        r'(?ms)^~~~text\n(.*?)\n~~~$',
+        lambda match: '~~~text\n' + ' '.join(match.group(1).split()) + '\n~~~',
+        document,
+    )
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--update', action='store_true')
@@ -45,6 +58,6 @@ if __name__ == '__main__':
     expected, count = render(original)
     if parser.parse_args().update:
         path.write_text(expected, encoding='utf-8', newline='\n')
-    elif expected != original:
+    elif comparable_help(expected) != comparable_help(original):
         raise SystemExit('CLI help changed. Run python tests/packaging/command_reference.py --update')
     print(f'{count} command help sections checked')

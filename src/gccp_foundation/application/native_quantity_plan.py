@@ -5,7 +5,7 @@ import re
 
 from .native_bootstrap import budget_rows_sha256
 from .native_cli import Rejected, digest
-from .native_material_edit import main_material_quantity
+from .native_material_edit import _parse_decimal, main_material_quantity
 from .native_quantity_batch import budget_snapshot, review_items, snapshot_capture
 from .native_runtime import displayed_quantity
 from .native_worker_support import rows
@@ -74,10 +74,10 @@ def projected_step(data, target):
             cells[column] = text
 
     def amount(quantity, price):
-        return (Decimal(quantity) * Decimal(price)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return (_parse_decimal(quantity) * _parse_decimal(price)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
     total = amount(shown, old[7])
-    delta = total - Decimal(old[8])
+    delta = total - _parse_decimal(old[8])
     set_column(path, 4, value)
     set_column(path, 6, shown)
     set_column(path, 8, number(total))
@@ -89,10 +89,62 @@ def projected_step(data, target):
             set_column(key, 8, number(amount(qty, material[7])))
     ancestor = path.rsplit('/', 1)[0]
     while ancestor:
-        set_column(ancestor, 8, number(Decimal(data[ancestor]['values'][8]) + delta))
+        set_column(ancestor, 8, number(_parse_decimal(data[ancestor]['values'][8]) + delta))
         ancestor = ancestor.rsplit('/', 1)[0]
     return dict(path=path, section=section_path(data, path), quota_code=old[0], name=old[2], unit=old[3],
                 note=old[12], quota_delta=number(delta), changes=changes)
+
+
+def load_plan_snapshot(text, expected_sha256):
+    # Offline projection only. The live batch writer still requires a bound inspection.
+    import json, math
+    from gccp_foundation.domain.json_values import loads
+    from .native_estimate_review import check_view
+
+    def unique(items):
+        result = dict(items)
+        if len(items) != len(result):
+            raise Rejected('QUANTITY_SNAPSHOT_INVALID','Duplicate field')
+        return result
+
+    data = json.loads(text,object_pairs_hook=unique)
+    if not (isinstance(data,dict) and data.get('schema')=='gccp.native-cli.v0.1'
+            and isinstance(data.get('data'),dict) and 'capture' in data['data']
+            and 'target_identity' in data['data']):
+        return loads(text)
+    try:
+        obj = data['data']
+        timing = obj.pop('timing_ms')
+        if not (isinstance(timing,dict) and set(timing)=={
+                'file_host_identity','bridge_prepare','view_navigation_and_snapshot',
+                'identity_and_schema_readback','total'} and all(
+                type(v) in (float,int) and 0<=v and math.isfinite(v) for v in timing.values())):
+            raise ValueError
+        # Preserve strict duplicate, non-finite and binary float checks on all business fields.
+        data = loads(json.dumps(data,ensure_ascii=False,allow_nan=False))
+        obj = data['data']
+        identity = obj['target_identity']
+        frame = obj['capture']
+        path = obj['navigation']['selected_path']
+        doc = identity['document']
+        if not (data['status']=='ok' and obj['entry_contract_version']=='gccp.entry-identity.v1'
+                and obj['capabilities']['write'] is False
+                and all(type(x['business_dispatches']) is int and x['business_dispatches']==0
+                        for x in (frame,obj))
+                and frame['status']=='observed' and frame['callback_on_app_thread'] is True
+                and frame['active_menu_actions']==[]
+                and type(frame['pid']) is int and frame['pid']>0
+                and frame['pid']==identity['window']['pid']==identity['process']['pid']
+                and frame['created_filetime']==identity['process']['created_filetime']
+                and doc['sha256']==obj['sha256']==expected_sha256.lower()
+                and obj['file_id']==doc['file_id'] and doc['workcopy_path']==obj['document']
+                and obj['navigation']['selected_tab']=='预算书'
+                and isinstance(path,list) and len(path)==3 and path[0]==doc['description']):
+            raise ValueError
+        check_view(frame,path,'预算书')
+        return dict(status='ok',data=frame)
+    except (KeyError,TypeError,ValueError,OverflowError,AttributeError) as exc:
+        raise Rejected('QUANTITY_SNAPSHOT_INVALID','Use a complete read-only unit-budget receipt') from exc
 
 
 def quantity_plan(snapshot, request, project_id, expected_sha256):

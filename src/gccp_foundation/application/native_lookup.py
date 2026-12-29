@@ -87,10 +87,12 @@ def verified_match(vendor, data, ctx):
 def query_batch(bridge, groups, ctx, *, allow_partial=False):
     """One window, one search per group. Poll reads only, reserving space to close."""
     frames = {}
+    opened = False
     bridge.call('open', timeout=30)
     try:
         wait_for_query(bridge, lambda s: s['query_windows'] == 1 and s['query_search_ready'] and s['query_close_ready'],
                        'QUOTA_QUERY_NOT_READY', 'The verified query controls did not become ready')
+        opened = True
         for term, expected in groups.items():
             if len(bridge.records) >= 43:
                 if allow_partial:
@@ -121,20 +123,30 @@ def query_batch(bridge, groups, ctx, *, allow_partial=False):
     finally:
         # A pending request must never be overwritten by a cleanup request.
         # The bridge also verifies the original window and unique close action.
-        bridge.call('close', timeout=30)
-        after = wait_for_query(bridge, lambda s: s['query_windows'] == 0,
+        if opened:
+            bridge.call('close', timeout=30)
+            after = wait_for_query(bridge, lambda s: s['query_windows'] == 0,
+                                   'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close',
+                                   attempts=min(12, max(1, 48-len(bridge.records))))
+        elif len(bridge.records) < 47:
+            current = bridge.call('probe', timeout=15)
+            if current.get('query_close_ready'):
+                bridge.call('close', timeout=30)
+                wait_for_query(bridge, lambda s: s['query_windows'] == 0,
                                'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close',
-                               attempts=min(12, 48-len(bridge.records)))
+                               attempts=min(12, max(1, 48-len(bridge.records))))
     return frames, after
 
 
 def query_single(bridge, term, code, ctx):
     """Use the same bounded query panel and require two consecutive complete candidate results."""
     stable=None
+    opened=False
     bridge.call('open',timeout=30)
     try:
         wait_for_query(bridge,lambda s: s['query_windows']==1 and s['query_search_ready'] and s['query_close_ready'],
                        'QUOTA_QUERY_NOT_READY','The verified query controls did not become ready')
+        opened=True
         receipt=bridge.call('search',expected_target=dict(code=term),timeout=30)
         if receipt.get('query_text')!=term or receipt.get('business_dispatches')!=0:
             raise Rejected('QUOTA_QUERY_CONTEXT_CHANGED','Exact query term was not accepted')
@@ -151,9 +163,18 @@ def query_single(bridge, term, code, ctx):
         else:
             raise Rejected('CANDIDATE_NOT_OBSERVED','No stable exact candidate result')
     finally:
-        bridge.call('close',timeout=30)
-        after=wait_for_query(bridge,lambda s:s['query_windows']==0,
-                             'QUOTA_QUERY_CLOSE_NOT_VERIFIED','The query window did not close')
+        if opened:
+            bridge.call('close',timeout=30)
+            after=wait_for_query(bridge,lambda s:s['query_windows']==0,
+                                 'QUOTA_QUERY_CLOSE_NOT_VERIFIED','The query window did not close',
+                                 attempts=min(12, max(1, 48-len(bridge.records))))
+        elif len(bridge.records) < 47:
+            current = bridge.call('probe', timeout=15)
+            if current.get('query_close_ready'):
+                bridge.call('close', timeout=30)
+                wait_for_query(bridge, lambda s: s['query_windows'] == 0,
+                               'QUOTA_QUERY_CLOSE_NOT_VERIFIED', 'The query window did not close',
+                               attempts=min(12, max(1, 48-len(bridge.records))))
     return matches,library,after
 
 

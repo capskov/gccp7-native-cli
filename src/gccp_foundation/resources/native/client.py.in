@@ -14,6 +14,14 @@ PID=__PID__;BIRTH=__BIRTH__;HWND=__HWND__
 COMMAND=__COMMAND_ID__
 PROFILE=Path(__PROFILE__)
 def write_new(path,data):
+    # Preserve every field, omit formatting only on the bounded transport.
+    if path.parent==BUILD and path.name in ('request.json','request.next.json'):
+        payload=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+        if len(payload)>48384:
+            raise ValueError('Native request exceeds bridge limit before dispatch')
+        with path.open('xb') as f:
+            f.write(payload);f.flush();os.fsync(f.fileno())
+        return
     with path.open('x',encoding='utf-8') as f:
         json.dump(data,f,ensure_ascii=False,indent=2);f.flush();os.fsync(f.fileno())
 class NativeBridge:
@@ -87,7 +95,8 @@ class NativeBridge:
                 time.sleep(delay)
                 delay=min(.2,delay*1.5)
             if not receipt.exists():raise TimeoutError('Native result pending/unknown; no repeat')
-            result=json.loads(receipt.read_text(encoding='utf-8'));record['receipt']=result
+            from gccp_foundation.application.receipt_read import read_result
+            result=read_result(receipt,deadline);record['receipt']=result
             if result.get('nonce')!=nonce or result.get('pid')!=PID or result.get('status')!='observed':raise ValueError('Native request blocked: '+str(result.get('error')))
             return result
         except Exception as e:

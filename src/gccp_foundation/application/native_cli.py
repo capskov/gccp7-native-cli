@@ -237,6 +237,13 @@ def execute(state, catalog_path, runtime_path, request, *, section_plan=None):
                                           (request['section_guard']['parent'],request['project_id'],section_plan)).fetchone()
                 if not parent or json.loads(parent['result'])['active_command_id'] != request['command_id']:
                     raise Rejected('SECTION_PLAN_INVALID', 'This section step is not active')
+            from .native_wave_cli import assert_tx_continuation_guard
+            assert_tx_continuation_guard(
+                store,
+                request['project_id'],
+                request['command_id'],
+                section_parent=request['section_guard']['parent'] if section_plan else None,
+            )
             store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,NULL,?)',
                 (request['command_id'], request['project_id'], digest(request), 'armed_unknown', int(time.time()*1000)))
         # No shell, automatic retries, alternate GUI route, or process launch for GCCP.
@@ -307,7 +314,9 @@ def run_section(args):
             try:
                 verify_live(manager,ctx,guard,capture)
                 if not index:
+                    from .native_wave_cli import verify_continuation_preflight
                     with store._transaction():
+                        verify_continuation_preflight(store, args.project_id, parent, plan)
                         store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
                                          (parent,args.project_id,signature,'batch_progress',encoded(batch),int(time.time()*1000)))
                 manifest, _, request = prepare_entry(None,args.state,args.inspector,args.project_id,None,
@@ -340,6 +349,16 @@ def run_section(args):
                 raise Rejected('SECTION_RUN_STOPPED', f'Stopped at {key}. Check command-status for {parent} and '
                                f'{key}. Do not replay. {exc}') from exc
         return batch
+
+
+def _attach_request_context(final, request):
+    if 'vendor_entry' in request:
+        final['vendor_entry'] = request['vendor_entry']
+    if 'candidate_evidence' in request:
+        final['candidate_evidence'] = request['candidate_evidence']
+    if 'section_guard' in request:
+        final['section_plan_sha256'] = request['section_guard']['plan_sha256']
+    return final
 
 
 def reconcile_pre_dispatch_stop(store, worker, request, original, result, *, candidate_stop=False):
@@ -405,9 +424,12 @@ def reconcile_pre_dispatch_stop(store, worker, request, original, result, *, can
         checked = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'], capture_output=True,
                                  text=True, encoding='utf-8', timeout=120, check=True)
         verify_budget(json.loads(checked.stdout))
-    final = {**result, 'status':('native_candidate_blocked_no_dispatch' if candidate_stop else 'native_navigation_blocked_no_dispatch'),
-             'readonly_reconciled':True,
-             'business_dispatches':0, 'new_business_dispatches':0}
+    final = _attach_request_context(
+        {**result, 'status':('native_candidate_blocked_no_dispatch' if candidate_stop else 'native_navigation_blocked_no_dispatch'),
+         'readonly_reconciled':True,
+         'business_dispatches':0, 'new_business_dispatches':0},
+        request,
+    )
     store.cancel(job_id)
     with store._transaction():
         current = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
@@ -566,17 +588,38 @@ def reconcile_rounded_quantity(store, worker, config, request, result, *, review
         meta['pending_one_command'] = None
         manager._metadata(project_id, meta)
         store.checkpoint(job['job_id'], dict(status='readback_verified_not_saved', evidence_id=ref, no_save=True))
-        final = {**result, 'status':'native_insert_quantity_budget_readback_verified_not_saved',
-                 'readonly_reconciled':True, 'new_business_dispatches':0, 'target_path':path,
-                 'quota':quota, 'resource_readback_verified':False, 'evidence_id':ref}
+        final = _attach_request_context(
+            {**result, 'status':'native_insert_quantity_budget_readback_verified_not_saved',
+             'readonly_reconciled':True, 'new_business_dispatches':0, 'target_path':path,
+             'quota':quota, 'resource_readback_verified':False, 'evidence_id':ref},
+            request,
+        )
         final.pop('error', None)
         final.pop('error_type', None)
-        if 'vendor_entry' in request:
-            final['vendor_entry'] = request['vendor_entry']
-        with store._transaction():
-            store.db.execute("UPDATE native_cli_commands SET phase='readback_verified',result=? WHERE command_id=?",
-                             (encoded(final), command_id))
+        from .native_batch_tx import cas_update_command
+        cas_update_command(
+            store, command_id, expected_phase='armed_unknown', new_phase='readback_verified',
+            new_result=final, project_id=project_id, error_code='COMMAND_CHANGED',
+            message='Rounded quantity command state changed concurrently',
+        )
         return final
+
+
+def require_quota_schema():
+    # Contract validation normally imports this lazily, after the ledger is armed.
+    try:
+        from jsonschema import Draft202012Validator
+        Draft202012Validator({})
+    except ImportError as exc:
+        raise Rejected('QUOTA_SCHEMA_MISSING','Use the CLI environment with the packaged jsonschema dependency before preparing quotas') from exc
+
+
+def inspect_dependency_stop(result):
+    return (result.get('status')=='stopped_no_replay'
+            and result.get('error_type')=='ModuleNotFoundError'
+            and result.get('error')=="No module named 'jsonschema'"
+            and result.get('mouse_keyboard_inputs')==0 and result.get('save_dispatches')==0
+            and len(result.get('ipc_records', []))==1 and not result.get('job_id'))
 
 
 def inspect_replacement_stop(result):
@@ -623,7 +666,7 @@ def reconcile_inspection_timeout(store, worker, request, original, result, inspe
         capture = json.loads(checked.stdout)
         snapshots = [prepared, capture]
         status = 'native_inspection_timeout_no_dispatch'
-        if inspect_replacement_stop(result):
+        if inspect_replacement_stop(result) or inspect_dependency_stop(result):
             receipt = record.get('receipt') or {}
             nonce = native.get('nonce')
             if (not nonce or receipt.get('nonce') != nonce or record_path.name != nonce+'.result.json'
@@ -633,13 +676,14 @@ def reconcile_inspection_timeout(store, worker, request, original, result, inspe
                     or list((worker.parent/'build').glob('*.native.intent'))):
                 raise Rejected('EVIDENCE_INCOMPLETE', 'Only the original completed inspection is allowed')
             snapshots.append(receipt)
-            status = 'native_inspection_file_replaced_no_dispatch'
+            status = ('native_inspection_dependency_missing_no_dispatch' if inspect_dependency_stop(result)
+                      else 'native_inspection_file_replaced_no_dispatch')
             budget = table(prepared, '工程量表达式')
             for snap in snapshots:
                 view = table(snap, '工程量表达式')
                 if (view.get('complete') is not True or view['rows'] != budget['rows']
                         or view['model_id_session_only'] != budget['model_id_session_only']):
-                    raise Rejected('NATIVE_READBACK_CHANGED', 'Budget changed during file replacement')
+                    raise Rejected('NATIVE_READBACK_CHANGED', 'Budget changed after initial inspection')
         for snapshot in snapshots:
             if (snapshot.get('status') != 'observed' or snapshot.get('callback_on_app_thread') is not True
                     or snapshot.get('pid') != session['pid'] or snapshot.get('created_filetime') != session['created_filetime']
@@ -647,8 +691,11 @@ def reconcile_inspection_timeout(store, worker, request, original, result, inspe
                 raise Rejected('NATIVE_READBACK_CHANGED', 'Original process and read-only observations required')
         if table(capture, '工程量表达式')['rows'] != table(prepared, '工程量表达式')['rows']:
             raise Rejected('NATIVE_READBACK_CHANGED', 'Original full budget and current readback differ')
-        final = {**result, 'status':status, 'readonly_reconciled':True,
-                 'business_dispatches':0, 'new_business_dispatches':0}
+        final = _attach_request_context(
+            {**result, 'status':status, 'readonly_reconciled':True,
+             'business_dispatches':0, 'new_business_dispatches':0},
+            request,
+        )
         with store._transaction():
             current = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
             if dict(current) != dict(original):
@@ -711,8 +758,11 @@ def reconcile_query_open_timeout(store, worker, request, original, inspector):
             raise Rejected('QUERY_CONTEXT_CHANGED', 'Close the original query panel before reconciliation')
         proof = store.put_evidence(project_id, session['session_id'], 'native_query_open_timeout_readback',
                                    dict(capture=captures[-1], records=result['ipc_records']))
-        final = {**result, 'status': 'native_query_open_timeout_no_dispatch', 'evidence_id': proof,
-                 'readonly_reconciled': True, 'business_dispatches': 0, 'new_business_dispatches': 0}
+        final = _attach_request_context(
+            {**result, 'status': 'native_query_open_timeout_no_dispatch', 'evidence_id': proof,
+             'readonly_reconciled': True, 'business_dispatches': 0, 'new_business_dispatches': 0},
+            request,
+        )
         store.cancel(job['job_id'])
         with store._transaction():
             current = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
@@ -723,7 +773,14 @@ def reconcile_query_open_timeout(store, worker, request, original, inspector):
         return final
 
 
-def verify_guard_records(root, result, session, intent_id):
+def stopped_before_insert(result):
+    return (result.get('error_type')=='FoundationError' and result.get('job_id')
+            and result.get('error')=='The workcopy file was replaced. Check the original command status before refreshing the binding.'
+            and result.get('status')=='stopped_no_replay' and result.get('save_dispatches')==0
+            and result.get('mouse_keyboard_inputs')==0 and 7<=len(result.get('ipc_records', []))<=22)
+
+
+def verify_guard_records(root, result, session, intent_id, *, replaced_before_call=False):
     """Only a synchronous, explicit refusal before queuing InsertNorm is conclusive."""
     def read(p):
         return json.loads(p.read_text(encoding='utf-8'))
@@ -755,6 +812,18 @@ def verify_guard_records(root, result, session, intent_id):
         operations.append(op)
         if op=='inspect':
             captures.append(receipt)
+    if replaced_before_call:
+        # Autosave may replace the disk file between begin_intent and validate_session.
+        # No transport intent for insert may exist. Require every original request/response pair.
+        received={p.name for p in build.glob('*.json')} - {'request.json','build-provenance.json','operations-provenance.json'}
+        if (not stopped_before_insert(result) or operations[:4]!=['inspect','prepare','open','search']
+                or operations[-2:]!=['select','inspect'] or not 1<=len(operations[4:-2])<=16
+                or any(op!='inspect' for op in operations[4:-2]) or set(ipc.iterdir())!=files
+                or received!={p.name.replace('.result.json','.json') for p in records}
+                or any(build.glob('*.native.intent')) or read(build/'request.json')!=native
+                or any(read(p)['request'].get('outer_intent_id') or read(p)['receipt'].get('error')!='' for p in records)):
+            reject()
+        return captures, dict(stopped_before_insert=True,observations=len(records))
     if (operations[:4] != ['inspect','prepare','open','search'] or operations[-1] != 'insert'
             or operations.count('select') != 1 or operations[-3:-1] not in (['select','inspect'],['inspect','select'])
             or not 1 <= operations.index('select')-4 <= 16
@@ -784,23 +853,24 @@ def reconcile_insert_guard(store, worker, request, original, result, inspector):
         meta = json.loads(project['metadata'])
         session = meta['session']
         pending = store.load_pending(pid)
+        replaced = stopped_before_insert(result)
         if (original['phase'] != 'armed_unknown' or result.get('command_id') != cid
                 or result.get('status') != 'stopped_no_replay' or result.get('save_dispatches') != 0
                 or result.get('mouse_keyboard_inputs') != 0 or job['job_key'] != cid or job['project_id'] != pid
-                or project['owner'] != jid or meta.get('dirty') is not True or len(pending)!=1
+                or project['owner'] != jid or meta.get('dirty') is not (not replaced) or len(pending)!=1
                 or saves.active(pid) or store.action_state(jid,'quantity') != 'planned'):
             raise Rejected('BUSINESS_RECEIPT_MISMATCH','Expected a single owned insert with no quantity or save')
         action, = pending
         iid = action['intent_id']
         ctx, body = json.loads(action['context']), json.loads(action['body'])
         if (action['job_id'] != jid or action['action_id'] != 'insert' or action['state']!='intent_durable'
-                or not iid or iid!=meta.get('pending_one_command') or action['receipt'] is not None
+                or not iid or (None if replaced else iid)!=meta.get('pending_one_command') or action['receipt'] is not None
                 or ctx['session']!=session or body['kind']!='ensure_quota'
                 or body['payload']['parent_ref']!='division.'+request['parent_id']
                 or any(body['payload']['quota_key'][k]!=request['candidate_'+v]
                        for k,v in [('code','code'),('name','name'),('unit','unit'),('trade','specialty')])):
             raise Rejected('BUSINESS_RECEIPT_MISMATCH','The durable intent does not match the original quota')
-        captures, refusal = verify_guard_records(worker.parent,result,session,iid)
+        captures, refusal = verify_guard_records(worker.parent,result,session,iid,replaced_before_call=replaced)
         ref, = ctx['preflight_evidence_ids']
         pre = store.read_evidence(ref,pid)
         baseline = table(captures[0],'工程量表达式')
@@ -818,10 +888,16 @@ def reconcile_insert_guard(store, worker, request, original, result, inspector):
                     or budget['model_id_session_only']!=baseline['model_id_session_only']
                     or snap(budget)!=snap(baseline)):
                 raise Rejected('NATIVE_READBACK_CHANGED','The complete budget must still match preflight')
-        proof = store.put_evidence(pid,session['session_id'],'native_insert_guard_refused',
+        if replaced:
+            verify_guard_records(worker.parent,result,session,iid,replaced_before_call=True)
+        kind='native_insert_autosave_preflight' if replaced else 'native_insert_guard_refused'
+        proof = store.put_evidence(pid,session['session_id'],kind,
                  dict(intent_id=iid,preflight=ref,refusal=refusal,readback=current,records=result['ipc_records']))
-        final = dict(result,status='native_insert_guard_no_dispatch',evidence_id=proof,readonly_reconciled=True,
-                     business_dispatches=0,new_business_dispatches=0)
+        final = _attach_request_context(
+            dict(result,status=('native_autosave_before_insert_no_dispatch' if replaced else 'native_insert_guard_no_dispatch'),evidence_id=proof,readonly_reconciled=True,
+                 business_dispatches=0,new_business_dispatches=0),
+            request,
+        )
         with store._transaction():
             live = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?',(cid,)).fetchone()
             if (dict(live)!=dict(original) or project_row()!=project or store.load_pending(pid)!=pending
@@ -835,7 +911,7 @@ def reconcile_insert_guard(store, worker, request, original, result, inspector):
             store.db.execute('UPDATE projects SET metadata=?,owner=NULL WHERE project_id=?',(encoded(meta),pid))
             store.db.execute("UPDATE native_cli_commands SET phase='no_dispatch_verified',result=? WHERE command_id=?",
                              (encoded(final),cid))
-            store._event(jid,'insert_guard_refusal_verified',dict(intent_id=iid,evidence_id=proof))
+            store._event(jid,'insert_autosave_no_dispatch' if replaced else 'insert_guard_refusal_verified',dict(intent_id=iid,evidence_id=proof))
         return final
 
 
@@ -851,11 +927,23 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
     try:
         initialize_commands(store)
         original = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (request['command_id'],)).fetchone()
-        if not original or original['request_digest'] != digest(request):
+        if (not original or original['project_id'] != request['project_id']
+                or original['request_digest'] != digest(request)):
             raise Rejected('COMMAND_NOT_FOUND', 'Exact original durable command required')
         if original['phase'] in ('readback_verified', 'no_dispatch_verified'):
-            return {**json.loads(original['result']), 'idempotent_reentry': True, 'new_business_dispatches': 0}
+            if not original['result']:
+                raise Rejected('COMMAND_NOT_FOUND', 'Terminal command receipt is missing')
+            receipt = {**json.loads(original['result']), 'idempotent_reentry': True, 'new_business_dispatches': 0}
+            if original['phase'] == 'readback_verified' and 'section_guard' in request:
+                from .native_section_run import reconcile_section_child
+                parent_update = reconcile_section_child(store, request, 'readback_verified')
+                if parent_update is not None:
+                    receipt['section_parent'] = parent_update
+            return receipt
         result = json.loads(original['result'] or '{}')
+        if (config.get('selected_anchor_contract')==1 and request.get('selected_anchor') is True
+                and request.get('save') is False and stopped_before_insert(result)):
+            return reconcile_insert_guard(store,worker,request,original,result,inspector)
         if (config.get('selected_anchor_contract')==1 and request.get('selected_anchor') is True
                 and request.get('save') is False and result.get('error_type')=='ValueError'
                 and result.get('error')=='Native request blocked: insert_once_or_selection_guard'):
@@ -867,7 +955,7 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
                                               reviewed_expression=reviewed_expression)
         if (config.get('selected_anchor_contract') == 1 and result.get('command_id') == request['command_id']
                 and result.get('save_dispatches') == 0
-                and (result.get('error_type') == 'TimeoutError' or inspect_replacement_stop(result))
+                and (result.get('error_type') == 'TimeoutError' or inspect_replacement_stop(result) or inspect_dependency_stop(result))
                 and len(result.get('ipc_records', [])) == 1 and not result.get('job_id')):
             return reconcile_inspection_timeout(store, worker, request, original, result, inspector)
         if (request.get('selected_anchor') is True and config.get('selected_anchor_contract') == 1
@@ -946,9 +1034,12 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
             matches = [t for t in capture['tables'] if t['headers'] == old['headers']]
             if len(matches) != 1 or not matches[0]['complete'] or matches[0]['rows'] != old['rows']:
                 raise Rejected('NATIVE_READBACK_CHANGED', 'Current native model differs from the saved receipt')
-        final = {**result, 'native_command_id':result['command_id'], 'command_id':request['command_id'],
-                 'readonly_reconciled':True, 'new_business_dispatches':0, 'catalog_entry_id':entry['id'],
-                 'catalog_identity_digest':entry['identity_digest'], 'reopen_verified':False}
+        final = _attach_request_context(
+            {**result, 'native_command_id':result['command_id'], 'command_id':request['command_id'],
+             'readonly_reconciled':True, 'new_business_dispatches':0, 'catalog_entry_id':entry['id'],
+             'catalog_identity_digest':entry['identity_digest'], 'reopen_verified':False},
+            request,
+        )
         with store._transaction():
             current = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (request['command_id'],)).fetchone()
             if dict(current) != dict(original):
@@ -958,6 +1049,11 @@ def reconcile(state, catalog_path, runtime_path, request, *, inspector=None, rev
             store._event(job['job_id'], 'native_cli_unknown_readonly_reconciled',
                 dict(command_id=request['command_id'], original_native_command_id=result['command_id'],
                      save_evidence_id=result['evidence_id'], new_dispatches=0))
+        if 'section_guard' in request:
+            from .native_section_run import reconcile_section_child
+            parent_update = reconcile_section_child(store, request, 'readback_verified')
+            if parent_update is not None:
+                final = {**final, 'section_parent': parent_update}
         return final
     finally:
         store.close()
@@ -988,7 +1084,7 @@ def build_parser(prog=None):
     for flag in ('state', 'runtime-root', 'workcopy'):
         binding.add_argument('--' + flag, required=True, type=Path)
     binding.add_argument('--expected-sha256', required=True)
-    binding.add_argument('--check-only', action='store_true', help='Check archive, host and window only; no binding or writes')
+    binding.add_argument('--check-only', action='store_true', help='Check archive, host, window and read-only ledger identity; no binding or writes')
     binding.add_argument('--budget-unit', help='GBQ7 only: exact current BJ2021 budget unit name')
     binding.add_argument('--refresh-from-inspector', type=Path,
                          help='Refresh the same open project after a disk replacement with unchanged verified budget')
@@ -1019,6 +1115,15 @@ def build_parser(prog=None):
     handoff = sub.add_parser('handoff-preflight', help='Review a handoff data file offline; plan candidate batches and identify unsupported writes')
     handoff.add_argument('--handoff', type=Path, required=True)
     handoff.add_argument('--source', type=Path, help='Optional original workfile for SHA256 verification')
+    handoff.add_argument('--compare-archive',type=Path,help='Offline multi-unit comparison only. Requires source, baseline and both hashes')
+    handoff.add_argument('--compare-archive-sha256')
+    handoff.add_argument('--baseline-archive',type=Path)
+    handoff.add_argument('--baseline-archive-sha256')
+    handoff.add_argument('--fee-target',type=Path, help='Offline: single-unit receiver GPB7; requires paired LiteCost, source and target hash')
+    handoff.add_argument('--fee-target-sha256')
+    handoff.add_argument('--fee-after',type=Path,help='Optional independently saved GPB7 for structural comparison')
+    handoff.add_argument('--fee-after-sha256')
+    handoff.add_argument('--project-scope', action='store_true', help='Include investment status (requires --source .lcwork)')
     handoff.add_argument('--emit-draft-batches', action='store_true', help='Include reviewed natural-unit draft items in batches of at most five; no write approval')
     fees = sub.add_parser('fee-review', help='Compare explicit reviewed fee identity/formula/rate to native read-only observations; no writes')
     fees.add_argument('--snapshot', type=Path,required=True)
@@ -1029,6 +1134,11 @@ def build_parser(prog=None):
     for name in ('project-id','command-id','code','name','formula','expected','value'):
         fee_edit.add_argument('--'+name, required=True)
     fee_edit.add_argument('--unit-path', action='append', required=True)
+    fee_edit.add_argument('--trial-project-cell',choices=['enable','percent','fixed','reserve','equipment','equipment-row',
+                            'ledger-name','ledger-unit','ledger-quantity','ledger-price'])
+    fee_edit.add_argument('--trial-project-view',type=Path)
+    fee_edit.add_argument('--trial-expense-review',type=Path,help='Original root review for test-copy project selection only')
+    fee_edit.add_argument('--trial-expense-plan',type=Path,help='Explicit LiteCost off decisions, test-copy only')
     fee_edit.add_argument('--trial-sha256', help='Reviewed GPB7 test copy SHA256')
     fee_edit.add_argument('--check-only',action='store_true')
     measure_edit = sub.add_parser('measure-rate-edit',help='Experimentally edit a reviewed original measure fee rate in a test GPB7')
@@ -1038,6 +1148,10 @@ def build_parser(prog=None):
         measure_edit.add_argument('--'+name,required=True)
     measure_edit.add_argument('--unit-path',action='append',required=True)
     measure_edit.add_argument('--check-only',action='store_true')
+    measure_edit.add_argument('--trial-green-profile',choices=('安装工程','市政工程'),
+                              help='Additional opt-in for an 18-column green safety leaf at the exact positive minimum')
+    measure_edit.add_argument('--trial-measures18-snapshot',type=Path,
+                              help='Test copies only: full reviewed 18-column read-open snapshot, existing disposal rate or explicit green trial')
     policy_edit=sub.add_parser('fee-policy-edit',help='Test original fee-policy rate separate from actual measure rates')
     for name in ('state','runtime-root'):
         policy_edit.add_argument('--'+name,type=Path,required=True)
@@ -1106,6 +1220,8 @@ def build_parser(prog=None):
     readonly.add_argument('--expected-sha256', required=True)
     readonly.add_argument('--runtime-root', required=True, type=Path)
     navigation = readonly.add_mutually_exclusive_group()
+    navigation.add_argument('--fee-transfer-review',action='store_true',
+                            help='Read one or two sibling BJ2025 units, measures, other expenses and root summary; restore budget')
     navigation.add_argument('--estimate-review', action='store_true',
                             help='Reconcile sibling budgets, fees, all-resource summaries and project amount')
     navigation.add_argument('--recheck-estimate', type=Path, metavar='JSON',
@@ -1179,6 +1295,7 @@ def build_parser(prog=None):
     price_view = sub.add_parser('price-view', help='Switch between the budget and native resource summary')
     price_view.add_argument('--view', choices=('预算书', '人材机汇总', 'controls'), default='人材机汇总')
     price_apply = sub.add_parser('price-apply', help='Apply reviewed prices to exact unlocked zero-price resource rows')
+    price_apply.add_argument('--basis-sha256', help='Pin bound single-unit GPB7 for LiteCost percentage checks')
     price_apply.add_argument('--command-id', required=True)
     price_apply.add_argument('--request', required=True, type=Path)
     price_apply.add_argument('--trial-history', type=Path,
@@ -1194,6 +1311,7 @@ def build_parser(prog=None):
         price_parser.add_argument('--runtime-root', required=True, type=Path)
         price_parser.add_argument('--project-id', required=True)
     price_reconcile = sub.add_parser('price-reconcile', help='Read back one original price write without replay')
+    price_reconcile.add_argument('--basis-sha256', help='Pin bound single-unit GPB7 for LiteCost percentage checks')
     price_reconcile.add_argument('--state', required=True, type=Path)
     price_reconcile.add_argument('--command-id', required=True)
     price_recovery = price_reconcile.add_mutually_exclusive_group()
@@ -1294,6 +1412,14 @@ def build_parser(prog=None):
     price_verify.add_argument('--state',type=Path,required=True)
     price_verify.add_argument('--command-id',required=True)
     price_verify.add_argument('--inspector',type=Path,required=True)
+    appender = sub.add_parser('material-append', help='GPB7 trial only: insert a second distinct main via Supplement Resources')
+    for opt in ('state','runtime-root','snapshot','request'):
+        appender.add_argument('--'+opt,type=Path,required=True)
+    for opt in ('project-id','command-id','trial-sha256'):
+        appender.add_argument('--'+opt,required=True)
+    appender.add_argument('--check-only',action='store_true')
+    appender.add_argument('--trial-blank-main',action='store_true',
+                          help='Require pristine native default material dialog and explicit main selection on a trial copy')
     material = sub.add_parser('material-edit', help='Edit one existing main material by verified row identity')
     for flag in ('state', 'runtime-root'):
         material.add_argument('--' + flag, required=True, type=Path)
@@ -1311,6 +1437,7 @@ def build_parser(prog=None):
     material.add_argument('--expect-unpriced', action='store_true',
                           help='Require an unpriced material before a name edit; block unexpected price readback')
     material.add_argument('--trial-content-sha256', help='TEST ONLY: reviewed SHA256 of a GPB7 named 测试版; allow exact resource content up to eight decimals, reject any rounded readback')
+    material.add_argument('--trial-expected-effective', help='GPB7 TEST ONLY: send high precision unchanged, verify a declared four-place hypothesis using quantity and amount')
     material.add_argument('--native-content-round4', action='store_true',
                           help='Explicitly review and apply a four-place resource content plan; report original value, quantity and amount delta. Use --check-only first.')
     material.add_argument('--price-components', type=Path, help='Allocate exact labor/material/machine costs for an identified zero-price supplement via original price distribution')
@@ -1482,8 +1609,68 @@ def build_parser(prog=None):
         action.add_argument('--command-id', required=True)
         if operation == 'quota-delete-confirm':
             action.add_argument('--reviewed-file-sha256', help='Operator-reviewed current disk digest for the original open dialog')
+    wave_plan = sub.add_parser(
+        'section-wave-plan',
+        help='Plan a read-only multi-wave cross-unit section campaign offline (max 5 items per wave)',
+    )
+    wave_plan.add_argument('--state', required=True, type=Path)
+    wave_plan.add_argument('--project-id', required=True)
+    wave_plan.add_argument('--campaign-id', required=True)
+    wave_plan.add_argument('--expected-sha256', required=True)
+    wave_plan.add_argument('--candidate-evidence', required=True)
+    wave_plan.add_argument('--items', required=True, type=Path)
+    wave_plan_snap = wave_plan.add_mutually_exclusive_group(required=True)
+    wave_plan_snap.add_argument('--snapshot', type=Path, help='Single-unit budget snapshot JSON')
+    wave_plan_snap.add_argument('--unit-snapshots', type=Path, help='Multi-unit snapshots JSON (list or map)')
+    wave_plan.add_argument('--unit-path', action='append', help='Unit path label when using --snapshot')
+    wave_plan.add_argument('--wave-size', type=int, default=5, help='Items per wave (1..5, default 5)')
+    wave_plan.add_argument('--output', type=Path, help='Write campaign manifest JSON without overwriting')
+    wave_audit = sub.add_parser(
+        'section-wave-audit',
+        help='Audit multi-wave campaign progress, evidence chain, and budget cursors strictly read-only',
+    )
+    wave_audit.add_argument('--state', required=True, type=Path)
+    wave_audit.add_argument('--manifest', required=True, type=Path)
+    wave_audit_snap = wave_audit.add_mutually_exclusive_group(required=True)
+    wave_audit_snap.add_argument('--snapshot', type=Path, help='Single-unit current budget snapshot JSON')
+    wave_audit_snap.add_argument('--unit-snapshots', type=Path, help='Multi-unit current snapshots JSON')
+    wave_audit.add_argument('--unit-path', action='append', help='Unit path label when using --snapshot')
+    wave_audit.add_argument('--emit-next-wave', type=Path, help='Export the next pending wave section-items JSON')
+    wave_audit.add_argument('--diagnose-recovery', action='store_true',
+                            help='Diagnose interrupted wave recovery state without modifying ledger')
+    wave_recover = sub.add_parser(
+        'section-wave-recover',
+        help='Recover an interrupted wave parent or emit remaining unstarted items without replaying settled items',
+    )
+    wave_recover.add_argument('--state', required=True, type=Path)
+    wave_recover.add_argument('--manifest', required=True, type=Path)
+    wave_recover.add_argument('--command-id', required=True, help='Target wave command_id from the campaign manifest')
+    wave_recover_snap = wave_recover.add_mutually_exclusive_group(required=False)
+    wave_recover_snap.add_argument('--snapshot', type=Path, help='Single-unit current budget snapshot JSON')
+    wave_recover_snap.add_argument('--unit-snapshots', type=Path, help='Multi-unit current snapshots JSON')
+    wave_recover.add_argument('--unit-path', action='append', help='Unit path label when using --snapshot')
+    wave_recover_emit = wave_recover.add_mutually_exclusive_group(required=False)
+    wave_recover_emit.add_argument(
+        '--emit-remaining',
+        type=Path,
+        help='Export remaining unstarted items JSON for a partially settled wave',
+    )
+    wave_recover_emit.add_argument(
+        '--reemit-remaining',
+        type=Path,
+        help='Strictly read-only re-export of an already issued unstarted continuation JSON',
+    )
+    wave_recover.add_argument('--recovery-suffix', default='r01',
+                              help='Continuation command suffix when emitting remaining sub-batch (default r01)')
     status = sub.add_parser('command-status'); status.add_argument('--state', required=True, type=Path)
     status.add_argument('--command-id', required=True)
+    status.add_argument('--audit-main-append', nargs=3, metavar=('SAVE_ID','BUDGET_JSON','SELECTION_JSON'),
+                        help='Read-only audit of an existing quota with a newly appended main after reopen')
+    status.add_argument('--audit-multi-main', nargs=3, metavar=('SAVE_ID','BUDGET_JSON','DETAIL_JSON'),
+                        help='Read-only audit of a saved, reopened multi-main quota-run')
+    status.add_argument('--audit-expense',type=Path,nargs=3,metavar=('ORIGINAL','SUMMARY','DETAIL'))
+    status.add_argument('--audit-late-save', type=Path, metavar='REOPEN_JSON',
+                        help='Read-only match of a late Save receipt and an independent read-open budget')
     status.add_argument('--include-resources', action='store_true',
                         help='Include archived resource rows verified for this command')
     status.add_argument('--audit-insert', action='store_true',
@@ -1513,7 +1700,7 @@ def main(argv=None):
             if any((args.refresh_from_inspector,args.accept_price_updates,args.reviewed_budget_sha256,
                     args.price_summary,args.budget_unit)):
                 raise Rejected('BIND_INPUT_INVALID','Use --check-only without live binding options')
-            data = check_binding(args.workcopy,args.expected_sha256)
+            data = check_binding(args.workcopy,args.expected_sha256,state=args.state)
         elif args.command == 'bind':
             from .native_bootstrap import bind_open
             data = bind_open(args.state, args.runtime_root, args.workcopy, args.expected_sha256,
@@ -1556,15 +1743,31 @@ def main(argv=None):
             request={k:getattr(args,k) for k in ('project_id','command_id','code','name','formula','expected','value')}
             request['unit']=args.unit_path
             if args.trial_sha256:request['trial_sha256']=args.trial_sha256
+            if args.trial_project_cell or args.trial_project_view:
+                if not args.trial_project_cell or args.trial_expense_review or args.trial_expense_plan:
+                    raise Rejected('PROJECT_CELL','One project mode required')
+                from .native_fee_edit import project_cell_request
+                request['cell']=project_cell_request(request,args.trial_project_cell,args.trial_project_view,args.check_only)
+            elif args.trial_expense_review or args.trial_expense_plan:
+                from .native_fee_edit import expense_trial
+                request['expense']=expense_trial(args.trial_expense_review,args.trial_expense_plan,request)
             data=edit_fee(args.state,args.runtime_root,request,check_only=args.check_only)
         elif args.command == 'measure-rate-edit':
             from .native_measure_edit import edit_measure
             request={k:getattr(args,k) for k in ('project_id','command_id','path','name','formula','expected','value','trial_sha256')}
             request['unit']=args.unit_path
-            snapshot=json.loads(args.basis_snapshot.read_text(encoding='utf-8-sig'))
             import hashlib
-            request['basis_snapshot_sha256']=hashlib.sha256(args.basis_snapshot.read_bytes()).hexdigest()
-            data=edit_measure(args.state,args.runtime_root,request,snapshot,check_only=args.check_only)
+            raw=args.basis_snapshot.read_bytes()
+            snapshot=json.loads(raw.decode('utf-8-sig'))
+            request['basis_snapshot_sha256']=hashlib.sha256(raw).hexdigest()
+            reviewed=None
+            if args.trial_green_profile:
+                request['green_profile']=args.trial_green_profile
+            if args.trial_measures18_snapshot:
+                raw=args.trial_measures18_snapshot.read_bytes()
+                reviewed=json.loads(raw.decode('utf-8-sig'))
+                request['trial18_sha256']=hashlib.sha256(raw).hexdigest()
+            data=edit_measure(args.state,args.runtime_root,request,snapshot,check_only=args.check_only,reviewed=reviewed)
         elif args.command == 'fee-policy-edit':
             from .native_fee_policy import edit_policy
             request={k:getattr(args,k) for k in ('project_id','command_id','field','expected','value','trial_sha256','policy_identity')}
@@ -1575,7 +1778,21 @@ def main(argv=None):
             data = recover_autosave(args.state,args.runtime_root,args.project_id,args.inspector)
         elif args.command == 'handoff-preflight':
             from .native_handoff_preflight import preflight_file
-            data = preflight_file(args.handoff, source=args.source, emit_draft_batches=args.emit_draft_batches)
+            archive_args=(args.baseline_archive,args.baseline_archive_sha256,
+                          args.compare_archive,args.compare_archive_sha256)
+            comparing=any(x is not None for x in archive_args)
+            if comparing and (args.emit_draft_batches or any(x is not None for x in
+                    (args.fee_target,args.fee_target_sha256,args.fee_after,args.fee_after_sha256))):
+                raise Rejected('HANDOFF_INVALID','Archive review cannot emit drafts or run single-unit fee transfer')
+            data = preflight_file(args.handoff, source=args.source, emit_draft_batches=args.emit_draft_batches,
+                                  project_scope=comparing or args.project_scope or args.fee_target is not None)
+            if comparing:
+                from .native_handoff_preflight import archive_review
+                data['archive_review'] = archive_review(args.handoff,args.source,data,*archive_args)
+            if any(v is not None for v in (args.fee_target,args.fee_target_sha256,args.fee_after,args.fee_after_sha256)):
+                from .native_handoff_preflight import fee_transfer
+                data['fee_transfer'] = fee_transfer(args.handoff,args.source,data['source_sha256'],
+                    args.fee_target,args.fee_target_sha256,args.fee_after,args.fee_after_sha256)
         elif args.command == 'quota-candidates':
             from .native_lookup import lookup, lookup_vendor
             if args.allow_partial and args.vendor_ids is None:
@@ -1620,8 +1837,10 @@ def main(argv=None):
             data = reconcile(args.state, args.db, args.runtime, json.loads(args.request.read_text(encoding='utf-8-sig')),
                              inspector=args.inspector, reviewed_expression=args.review_expression)
         elif args.command in ('runtime-prepare','quota-run') and args.section_items is not None:
+            require_quota_schema()
             data = run_section(args)
         elif args.command in ('runtime-prepare', 'quota-run'):
+            require_quota_schema()
             from .native_runtime import prepare_entry
             if args.item_sections or args.expected_sha256 is not None or getattr(args,'review_sha256',None) is not None:
                 raise Rejected('SECTION_PLAN_INVALID','Section SHA256 options require --section-items')
@@ -1681,6 +1900,9 @@ def main(argv=None):
         elif args.command == 'supplement-price-verify':
             from .native_material_edit import reconcile_component_price
             data=reconcile_component_price(args.state,args.command_id,args.inspector)
+        elif args.command == 'material-append':
+            from .native_main_append import append
+            data = append(args)
         elif args.command == 'material-edit':
             from .native_material_edit import edit_material
             request = {key: getattr(args, key) for key in (
@@ -1709,6 +1931,10 @@ def main(argv=None):
                 if request['field'] != 'resource-content':
                     raise Rejected('RESOURCE_PRECISION_MODE_INVALID','--native-content-round4 is for resource content only')
                 request['native_content_round4']=True
+            if args.trial_expected_effective is not None:
+                if not args.trial_content_sha256 or args.native_content_round4:
+                    raise Rejected('RESOURCE_PRECISION_TEST_ONLY', 'Require a separate exact input trial and reviewed copy')
+                request['trial_expected_effective'] = args.trial_expected_effective
             if args.trial_content_sha256 is not None:
                 if request['field'] != 'resource-content':
                     raise Rejected('RESOURCE_PRECISION_TEST_ONLY', '--trial-content-sha256 is for resource content only')
@@ -1729,9 +1955,10 @@ def main(argv=None):
             from .native_revision import revision_command
             data = revision_command(args)
         elif args.command == 'quota-quantity-plan':
-            from .native_quantity_plan import quantity_plan
+            from .native_quantity_plan import quantity_plan, load_plan_snapshot
             from gccp_foundation.domain.json_values import loads
-            data = quantity_plan(loads(args.snapshot.read_text(encoding='utf-8-sig')),
+            snapshot = load_plan_snapshot(args.snapshot.read_text(encoding='utf-8-sig'),args.expected_sha256)
+            data = quantity_plan(snapshot,
                                  loads(args.request.read_text(encoding='utf-8-sig')),
                                  args.project_id, args.expected_sha256)
         elif args.command == 'quota-quantity-batch':
@@ -1941,7 +2168,7 @@ def main(argv=None):
                 data = plan_prices(capture['rows'],**sources)
         elif args.command == 'price-reconcile':
             from .native_price import reconcile_price
-            data = reconcile_price(args.state, args.command_id, refresh_view=args.refresh_view,
+            data = reconcile_price(args.state, args.command_id, basis_sha256=args.basis_sha256, refresh_view=args.refresh_view,
                                    confirm_staged=args.confirm_staged)
         elif args.command in ('price-view', 'price-apply'):
             from .native_price import price_command
@@ -1953,7 +2180,7 @@ def main(argv=None):
                     raise Rejected('PRICE_SELECTION_INVALID', 'Select exactly one resource')
                 data = price_command(args.state, args.runtime_root, args.project_id, operation='apply',
                                      command_id=args.command_id, items=items, assistant_root=args.assistant_root, native_direct=args.native_direct,
-                                     trial_history=args.trial_history,
+                                     trial_history=args.trial_history, basis_sha256=args.basis_sha256,
                                      check_only='select' if args.select_only else args.check_only)
         elif args.command == 'quantity-variables':
             from .native_quantity_variables import read_quantity_variables
@@ -1980,7 +2207,7 @@ def main(argv=None):
                              unit_path=args.unit_path, tab=args.tab, ribbon=args.ribbon, unit_budget=args.unit_budget,
                              unit_budgets=read_unit_paths(args.unit_budgets) if args.unit_budgets else None,
                              compare_units=args.compare_units, estimate_review=args.estimate_review,
-                             recheck_estimate=args.recheck_estimate)
+                             recheck_estimate=args.recheck_estimate,fee_transfer_review=args.fee_transfer_review)
         elif args.command == 'supplement-price-confirm':
             from .native_material_edit import confirm_supplement_price
             data = confirm_supplement_price(args.state, args.runtime_root, args.command_id)
@@ -2002,6 +2229,35 @@ def main(argv=None):
             r = subprocess.run([sys.executable, '-X', 'utf8', str(worker), '--inspect'], capture_output=True,
                                text=True, encoding='utf-8', timeout=120, check=True)
             data = json.loads(r.stdout)
+        elif args.command == 'section-wave-plan':
+            from .native_wave_cli import plan_wave_campaign_cli
+            data = plan_wave_campaign_cli(args)
+        elif args.command == 'section-wave-audit':
+            from .native_wave_cli import audit_wave_campaign_cli
+            data = audit_wave_campaign_cli(args)
+        elif args.command == 'section-wave-recover':
+            from .native_wave_cli import recover_wave_campaign_cli
+            data = recover_wave_campaign_cli(args)
+        elif args.command == 'command-status' and args.audit_expense:
+            if any((args.audit_main_append,args.audit_multi_main,args.audit_late_save,args.audit_section,args.audit_insert,args.include_resources)):
+                raise Rejected('EXPENSE_SCOPE','Audit one original selection in isolation')
+            from .native_fee_edit import audit_expense
+            data=audit_expense(args.state,args.command_id,*args.audit_expense)
+        elif args.command == 'command-status' and args.audit_main_append:
+            if args.audit_multi_main or args.audit_late_save or args.audit_section or args.audit_insert or args.include_resources:
+                raise Rejected('MAIN_APPEND_BLOCKED','Run the append audit separately')
+            from .native_main_append import audit_cli
+            data = audit_cli(args)
+        elif args.command == 'command-status' and args.audit_multi_main:
+            if args.audit_late_save or args.audit_section or args.audit_insert or args.include_resources:
+                raise Rejected('INSERT_AUDIT_MISMATCH', 'Run the multi-main audit separately')
+            from .native_multi_main import audit_reopened_insert
+            data = audit_reopened_insert(args.state, args.command_id, *args.audit_multi_main)
+        elif args.command == 'command-status' and args.audit_late_save:
+            if args.audit_section or args.audit_insert or args.include_resources:
+                raise Rejected('SAVE_AUDIT_MISMATCH', 'Inspect the original Save separately')
+            from .native_save_audit import audit
+            data = audit(args.state, args.command_id, args.audit_late_save)
         else:
             store = Ledger(args.state)
             try:

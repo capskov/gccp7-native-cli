@@ -92,7 +92,7 @@ class ScopedRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             output=render(templates,Path(root),entry=self.entry(),identity=identity,quantity=quantity,
                 request=request,session=dict(pid=99,created_filetime='123',hwnd=987),
-                profile=Path('C:/synthetic/profile.json'),title_prefix='synthetic - ',owner='job.synthetic',
+                profile=Path('C:/synthetic/profile.json'),title_prefix=r'synthetic - C:\folder/sub - ',owner='job.synthetic',
                 budget_count=77,parent_name='实际父项',parent_path='/0/4',
                 anchor_values=['3-196','定','existing','个','0','0','0','0','0','','0','',''],child_count=3)
             # Executable Python is parsed, not run: this test cannot access GCCP.
@@ -101,6 +101,7 @@ class ScopedRuntimeTests(unittest.TestCase):
             self.assertIn('bm->rowCount(parent)!=4',output['operations.h'])
             self.assertIn('PROFILE=Path(',output['cli_bridge.py'])
             self.assertNotIn('__PROJECT_TITLE_PREFIX__',output['cli_bridge.py'])
+            self.assertIn('synthetic - C:/folder/sub - ',output['cli_bridge.py'])
             self.assertIn("quantity='2'",output['worker.py'])
             self.assertIn("value='0'",output['worker.py'])
             self.assertIn('wait_for_saved_workcopy(file_path,prior,timeout=480)',output['worker.py'])

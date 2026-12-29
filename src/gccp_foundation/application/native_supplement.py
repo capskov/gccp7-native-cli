@@ -95,6 +95,10 @@ def supplement_quota(state, runtime_root, inspector, request, *, check_only=Fals
         raise Rejected('SUPPLEMENT_CODE_INVALID', 'Provide 补 followed by a distinct supplemental code')
     if not request['name'].strip() or len(request['name']) > 100 or any(ord(c) < 32 for c in request['name']):
         raise Rejected('SUPPLEMENT_NAME_INVALID', 'Provide one nonempty supplemental item name')
+    if 'unit' in request:
+        unit = request['unit']
+        if not isinstance(unit, str) or not unit.strip() or len(unit) > 20 or any(ord(c) < 32 for c in unit):
+            raise Rejected('SUPPLEMENT_UNIT_INVALID', 'Provide one nonempty supplemental unit')
     request['quantity'] = normalize_quantity(request['quantity'])
     if 'fee_components' in request:
         if not check_only and not request.get('trial_components_sha256'):
@@ -245,6 +249,15 @@ def prepare_form(bridge, budget, check_only):
     return before, opened
 
 
+def _supplement_decimal(value):
+    if not isinstance(value, str):
+        raise ValueError('Expected a decimal cell string')
+    text = value.strip()
+    if not re.fullmatch(r'-?(?:[0-9]{1,16}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:\.[0-9]{1,20})?', text):
+        raise ValueError(f'Invalid decimal cell: {value!r}')
+    return Decimal(text.replace(',', ''))
+
+
 def verify_supplement(before, after, request, parent):
     matches = [r for r in after['rows'] if r['values'][0] == request['code']]
     if len(matches) != 1:
@@ -256,8 +269,9 @@ def verify_supplement(before, after, request, parent):
     if (row['row_path_session_only'].rsplit('/', 1)[0] != parent
             or values[1] != '补'
             or values[2:4] != [request['name'], request['unit']]
-            or Decimal(values[4]) != Decimal(request['quantity']) or Decimal(values[6]) != Decimal(request['quantity'])
-            or Decimal(values[7]) != price or Decimal(values[8]) != amount):
+            or _supplement_decimal(values[4]) != Decimal(request['quantity'])
+            or _supplement_decimal(values[6]) != Decimal(request['quantity'])
+            or _supplement_decimal(values[7]) != price or _supplement_decimal(values[8]) != amount):
         raise ValueError('Supplemental row identity, quantities or reviewed direct costs differ')
 
     def normalized(model, exclude=None):
@@ -274,6 +288,18 @@ def verify_supplement(before, after, request, parent):
 
     if normalized(before) != normalized(after, row):
         raise ValueError('Unrelated budget data changed during supplementation')
+    before_ancestors = {
+        r['row_path_session_only']: r['values']
+        for r in before['rows']
+        if row['row_path_session_only'].startswith(r['row_path_session_only'] + '/')
+    }
+    for r in after['rows']:
+        path = r['row_path_session_only']
+        if path in before_ancestors:
+            old_total, new_total = before_ancestors[path][8], r['values'][8]
+            if old_total.strip() or new_total.strip():
+                if _supplement_decimal(new_total) - _supplement_decimal(old_total) != amount:
+                    raise ValueError('Ancestor subtotal delta differs from supplemental amount')
     return values
 
 
@@ -283,7 +309,10 @@ def verify_component_resources(capture,request):
     """
     budget=table(capture,'工程量表达式')
     current=budget.get('current',{})
-    if not current.get('verified') or current.get('values',[None])[0]!=request['code']:
+    current_values=current.get('values')
+    if (not current.get('verified') or not isinstance(current_values, list) or not current_values
+            or current_values[0]!=request['code']
+            or (len(current_values)>=2 and current_values[1]!='补')):
         raise ValueError('Inserted supplement not current; component persistence unverified')
     resources=table(capture,'单位')
     if resources.get('headers')!=['编码','类别','名称','规格及型号','单位','损耗率','含量','数量','市场价','合价','锁定数量','是否计价','原始含量']:
@@ -294,14 +323,15 @@ def verify_component_resources(capture,request):
     components=request['fee_components']
     quantity=Decimal(request['quantity'])
     for rr in resources['rows']:
-        v=rr['values']
-        if len(v)!=13 or v[1] not in kinds or v[10]!='false' or v[11]!='true':
+        v=rr.get('values') if isinstance(rr, dict) else None
+        if (not isinstance(v, list) or len(v)!=13 or not all(isinstance(x, str) for x in v)
+                or v[1] not in kinds or v[10]!='false' or v[11]!='true'):
             raise ValueError('Unrecognized supplemental resource category')
         key=kinds[v[1]];counts[key]+=1
-        if (Decimal(v[6])!=1 or Decimal(v[7].replace(',',''))!=quantity
-                or Decimal(v[8].replace(',',''))!=Decimal(components[key])):
+        if (_supplement_decimal(v[6])!=1 or _supplement_decimal(v[7])!=quantity
+                or _supplement_decimal(v[8])!=Decimal(components[key])):
             raise ValueError('Native component quantity or unit price differs: '+key)
-        actual[key]+=Decimal(v[9].replace(',',''))
+        actual[key]+=_supplement_decimal(v[9])
     expected={key:(Decimal(value)*quantity).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
               for key,value in components.items()}
     if actual!=expected or any(counts[k]!=1 if Decimal(components[k])>0 else counts[k]>1 for k in counts):

@@ -29,7 +29,8 @@ def compare_fee_review(snapshot,expected):
     require(isinstance(snapshot,dict) and snapshot.get('status')=='ok' and isinstance(snapshot.get('data'),dict),
             'Use a successful original read-only native snapshot')
     data=snapshot['data']
-    require(isinstance(expected,dict) and isinstance(expected.get('units'),list) and expected['units'],
+    require(isinstance(expected,dict) and isinstance(expected.get('units'),list) and expected['units']
+            and all(isinstance(item,dict) and 'path' in item for item in expected['units']),
             'Provide a reviewed explicit unit and fee settings list')
     paths=[item['path'] for item in expected['units']]
     validate_unit_paths(paths)
@@ -37,7 +38,10 @@ def compare_fee_review(snapshot,expected):
     if observations is None:
         require(len(paths)==1 and isinstance(data.get('capture'),dict),'Provide the exact fee view for one unit')
         observations=[dict(path=paths[0],fees=data['capture'])]
-    require(isinstance(observations,list) and len({tuple(u['path']) for u in observations})==len(observations),
+    require(isinstance(observations,list)
+            and all(isinstance(u,dict) and isinstance(u.get('path'),list) and isinstance(u.get('fees'),dict)
+                    for u in observations)
+            and len({tuple(u['path']) for u in observations})==len(observations),
             'Repeated or invalid native unit paths')
     captured={tuple(u['path']):u['fees'] for u in observations}
     report=[]
@@ -46,7 +50,9 @@ def compare_fee_review(snapshot,expected):
         require(tuple(path) in captured,'The exact expected unit is missing from the native observation')
         actual=fee_rows(captured[tuple(path)],path)
         desired={}
-        for row in unit.get('rows',[]):
+        unit_rows=unit.get('rows')
+        require(isinstance(unit_rows,list),'No reviewed fee rows for the unit')
+        for row in unit_rows:
             require(isinstance(row,dict) and set(row)=={'code','name','formula','rate'}
                     and all(isinstance(v,str) and len(v)<=400 for v in row.values())
                     and bool(row['name']) and (not row['rate'] or numeric(row['rate']) is not None),

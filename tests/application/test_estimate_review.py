@@ -96,6 +96,45 @@ class ReviewTests(TestCase):
         with self.assertRaises(Rejected):
             scope(self.unit['budget'])
 
+    def test_only_known_filtered_resource_tree_can_be_expanded(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from gccp_foundation.application.native_estimate_review import _expand_resource_filter
+        from gccp_foundation.application.native_cli import Rejected
+        host = dict(pid=17, created_filetime='99')
+        ok = dict(**host, status='observed', callback_on_app_thread=True, business_dispatches=0)
+        fresh = dict(deepcopy(self.unit['prices']), **ok)
+        frame = deepcopy(fresh)
+        rows = frame['navigation_inventory']['trees'][1]['rows']
+        child = ['所有人材机', '材料表']
+        rows[0]['current'] = False
+        rows.append(dict(path=child, current=True))
+        bridge = Mock(records=[])
+        bridge.call.return_value = dict(**ok, selected_path=child[:1], application_selection_changed=True)
+        def expand(p, path=None):
+            return _expand_resource_filter(p, path or self.path, bridge, SimpleNamespace(**host),
+                                           lambda _: dict(capture=fresh), Mock(), 6)
+        self.assertEqual(expand(fresh), (fresh, None))
+        with self.assertRaises(Rejected):
+            expand(frame, ['其他单位'])
+        rows.append(dict(path=['所有人材机'], current=False))
+        with self.assertRaises(Rejected):
+            expand(frame)
+        rows.pop()
+        bridge.records = [1]*41
+        with self.assertRaises(Rejected):
+            expand(frame)
+        bridge.call.assert_not_called()
+        bridge.records = []
+        self.assertEqual(expand(frame), (fresh, child))
+        bridge.call.assert_called_once_with('read.navigate', expected_target=dict(unit_path=child[:1], tab='', ribbon=''))
+        fresh['pid'] += 1
+        with self.assertRaises(Rejected):
+            expand(frame)
+        bridge.call.return_value['business_dispatches'] = 1
+        with self.assertRaises(Rejected):
+            expand(frame)
+
     def test_full_ancestor_chain_and_leaf_siblings(self):
         path=['工程','大项','单项','甲']
         tree=dict(complete=True,rows=[dict(path=path[:i],current=i==len(path)) for i in range(1,len(path)+1)])

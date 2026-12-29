@@ -1,6 +1,8 @@
 # 广联达 GCCP7 原生桥 CLI
 
-**0.5.2**：增加原厂费用汇总费率及补项三类费用分摊、精确层级导航与同父三级分部插入、外部工作稿预检、候选批查局部成功保留、自动保存替换核验及显式四位含量方案。措施实际费率和安全政策费率的新增命令保留授权测试文件门槛；未确认的能力不作生产写入。详见[本版适用范围和验收边界](docs/field-readiness.md)。
+**0.6.1.dev6 开发预览（Windows x64）**：从 0.5.2 更新，整合更可靠的批次事务与恢复、原厂只读身份校验、完整层级的取费与总投资联查、项目费用选择和设备台账试验、主材/数量和精度证据，以及新增离线迁移审查。完整变化见 [变更记录](CHANGELOG.md)，实机能力限制见 [适用范围](docs/field-readiness.md)。
+
+这是开发预览源码，已验证的范围和试验功能区分明确；不自动安装或替换 0.5.2 稳定版，不承诺任意版本、完整导入导出或独立 GPB7 文件写入。所有原厂写入只允许正常授权的指定测试副本，保留文件指纹、目标身份、间隔校验和原命令证据。
 
 本版原厂实机验证的 E/F/G/H 费率、零价补项后人工/材料/机械费用分摊及同父三级分部支持，均已保存和重新打开核验。
 
@@ -11,8 +13,8 @@
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **正式版 v0.5.2**（Windows x64） · [下载与校验](https://github.com/capskov/gccp7-native-cli/releases/latest) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
-- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.5.2）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
+- **开发预览 v0.6.1.dev6**（Windows x64） · 源码更新；稳定版仍见 [下载与校验](https://github.com/capskov/gccp7-native-cli/releases) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.6.1.dev6）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
 
 整份概算先看[开工路线与工具选择](docs/estimating/efficiency.md)。用[完整联查](docs/estimate-check.md)判断取费和价源能否沿用，再把目标汇成[分批计划](docs/template-plan.md)。单项已确定时直接查对应命令。
 
@@ -42,7 +44,7 @@ Windows Build 包包含 CLI wheel 和独立报价助手。双击 `price-assistan
 
 ## 安装和绑定
 
-**新电脑请先走 [一站式安装与验收](docs/first-install.md)**。下载 Windows Build ZIP 后运行其中的安装脚本，无需本机旧底座或旧仓库。命令速查见 [命令地图](docs/agent-commands.md)，完整参数见 [命令参考](docs/command-reference.md)，西王佐倍数和待核个案见 [西王佐恢复](docs/wangzuo-recovery.md)。
+**新电脑请先走 [一站式安装与验收](docs/first-install.md)**。下载 Windows Build ZIP 后运行其中的安装脚本，无需本机旧底座或旧仓库。命令速查见 [命令地图](docs/agent-commands.md)，完整参数见 [命令参考](docs/command-reference.md)，历史倍数核查案例见 [恢复说明](docs/wangzuo-recovery.md)。
 
 实机操作需要 Windows x64、Python 3.12、已安装且与配置指纹一致的 GCCP7、MSVC x64 工具链、Windows SDK、Qt 5.9.9 x64 MSVC SDK。安装包声明支持 Python 3.12 及以上，本次独立安装验证使用 3.12。北京 2025 原厂子目索引随 CLI 安装，可独立离线检索。用 PowerShell 建立独立环境，从源码安装时运行 `pip install .`。拿到 wheel 时，将该行的 `.` 换成 wheel 的实际路径。
 

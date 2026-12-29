@@ -67,7 +67,7 @@ def send_assistant_quote(link, bridge, row, source, item):
     material = body['Materials'][0]
     if ((str(material['Code']), str(material['Unit'])) != (row[0], row[4])
             or normalize(str(material['Name']) + str(material['Spec'])) != normalize(row[2] + row[3])
-            or Decimal(str(material['Quantity'])) != Decimal(row[5])):
+            or _decimal(material['Quantity']) != _decimal(row[5])):
         raise ValueError('Assistant selected a different resource')
     tax_basis = item.get('tax_basis', 'ex_tax')
     if body['TaxMethod'] != (1 if tax_basis == 'ex_tax' else 0):
@@ -85,11 +85,38 @@ def send_assistant_quote(link, bridge, row, source, item):
                     Decimal('1'), precision=max(2, *(-value.as_tuple().exponent for value in rates.values())))
 
 
+from .native_batch_tx import cas_update_command, parse_grid_decimal, verify_terminal_reentry
+
+_PRICE_REENTRY_STATUSES = frozenset({
+    'native_price_verified_not_saved',
+    'native_price_batch_verified_not_saved',
+    'native_price_batch_no_dispatch_verified',
+    'native_price_no_dispatch_verified',
+    'native_price_save_verified',
+})
+
+
+def _decimal(value):
+    try:
+        return parse_grid_decimal(value.strip() if isinstance(value, str) else value)
+    except InvalidOperation as exc:
+        raise ValueError(f'Invalid decimal cell: {value!r}') from exc
+
+
 def summary(capture):
-    matches = [tab for tab in capture['tables'] if tab['complete'] and tab['headers'] in SUMMARY_HEADER_VARIANTS]
+    tables = capture.get('tables') if isinstance(capture, dict) else None
+    matches = [tab for tab in (tables or ())
+               if isinstance(tab, dict) and tab.get('complete') is True and tab.get('headers') in SUMMARY_HEADER_VARIANTS]
     if len(matches) != 1:
         raise Rejected('PRICE_SUMMARY_NOT_UNIQUE', 'Open the native resource summary with all resources visible')
-    return [row['values'] for row in matches[0]['rows']]
+    width = len(matches[0]['headers'])
+    rows = matches[0].get('rows')
+    if (not isinstance(rows, list)
+            or any(not isinstance(row, dict) or not isinstance(row.get('values'), list)
+                   or len(row['values']) != width or not all(isinstance(v, str) for v in row['values'])
+                   for row in rows)):
+        raise Rejected('PRICE_SUMMARY_NOT_UNIQUE', 'Resource summary rows are malformed or incomplete')
+    return [row['values'] for row in rows]
 
 
 def indexed_summary(capture):
@@ -115,11 +142,17 @@ def reviewed_price(item):
 
 def matches_current_price(item, row):
     expected = item.get('expected_current')
-    if expected is None:
-        return Decimal(row[6]) == 0
-    return (set(expected) == {'price', 'source', 'quantity'}
-            and Decimal(row[6]) == Decimal(str(expected['price']))
-            and row[8] == expected['source'] and row[5] == str(expected['quantity']))
+    try:
+        current_price = _decimal(row[6])
+        if expected is None:
+            return current_price == 0
+        if set(expected) != {'price', 'source', 'quantity'}:
+            return False
+        return (current_price == _decimal(expected['price'])
+                and row[8] == expected['source']
+                and (row[5] == str(expected['quantity']) or _decimal(row[5]) == _decimal(expected['quantity'])))
+    except ValueError:
+        return False
 
 
 def build_price_bridge(directory, command, meta, profile):
@@ -140,9 +173,82 @@ def verify_price_delta(before, after, key, price, source, source_set, *, staged=
                               staged=staged)[key]
 
 
-def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=None):
+def _archive_projection(path, sha, before, target, price, *, reconciled=False):
+    """Load only the pinned bound workcopy. No ratios/expected amounts from the caller."""
+    if not re.fullmatch('[0-9a-f]{64}', sha or '') or file_sha256(path) != sha:
+        raise ValueError('Price basis archive fingerprint changed')
+    try:
+        from litecost.project import Project
+        from litecost import kernel, metrics
+    except ImportError as exc:
+        raise ValueError('LiteCost reader required for pinned percentage verification') from exc
+    archive = Project.open(path)
+    if archive.errors or archive.warning or archive.sha256 != sha or len(archive.units) != 1:
+        raise ValueError('Expected a verified single-unit price basis archive')
+    unit, = archive.units.values()
+    from copy import deepcopy
+    model = deepcopy(unit.model)
+    kinds = {1:'人', 2:'材', 3:'机', 5:'主'}
+    formulas = {'SC_ZMRGF': ('99460004','机','其他机具费','占人工费','元'),
+                'SC_ZMCLF': ('34000011','材','其他材料费','占材料费','元')}
+    identities, ratios, affected = {}, {}, {}
+    for lid, link in model['links'].items():
+        rid = link['resource']
+        r = unit.data['resources'][rid]
+        key = (r['code'], kinds.get(r['category']), r['name'], r['spec'] or '', r['unit'])
+        if (not key[1] or link['fixed'] or identities.setdefault(key, rid) != rid
+                or link['usage'] < 0 or model['items'][link['item']]['qty'] <= 0):
+            raise ValueError('Unsupported price basis scope or duplicate resource')
+        expr = link['factor_expr']
+        if expr or key in formulas.values():
+            if formulas.get(expr) != key or model['resources'][rid]['price'] != 1 or link['usage'] <= 0:
+                raise ValueError('Unexpected percentage resource relation')
+            ratios[str(lid)] = dict(parent=link['item'], code=key[0], expression=expr, percent=str(link['usage']))
+            affected[key] = rid
+    if not affected or target[:5] in affected or target[:5] not in identities or target not in before:
+        raise ValueError('No verified direct price basis')
+    rid = identities[target[:5]]
+    old = _decimal(before[target][6])
+    if old != 0 or model['resources'][rid]['price'] not in ((old, _decimal(price)) if reconciled else (old,)):
+        raise ValueError('Expected a first price or its autosaved receipt')
+    model['resources'][rid]['price'] = old
+
+    def project():
+        _, rolled = metrics.amounts(model, kernel.calculate(model))
+        return {k:(rolled[i][0], model['resources'][i]['price'], rolled[i][1])
+                for k,i in identities.items() if k not in affected or rolled[i][0] != 0}
+
+    expected = project()
+    actual = {tuple(row[:5]):tuple(_decimal(v) for v in row[5:8]) for row in before.values()}
+    if len(actual) != len(before) or actual != expected:
+        raise ValueError('Price basis does not cover the complete original summary')
+    model['resources'][rid]['price'] = _decimal(price)
+    projected = project()
+    if file_sha256(path) != sha:
+        raise ValueError('Price basis changed during verification')
+    return dict(sha256=sha, unit=unit.id, links=ratios,
+                derived=[list(k)+[str(v) for v in projected[k]] for k in affected if k in projected])
+
+
+def _verify_projected_fees(after, projection):
+    expected = {tuple(row[:5]):tuple(_decimal(v) for v in row[5:8]) for row in projection['derived']}
+    seen = set()
+    for row in after.values():
+        key = tuple(row[:5])
+        if key not in expected and not (row[2].startswith('其他') and row[3].startswith('占')):
+            continue
+        if (key not in expected or key in seen or row[6] != '1'
+                or tuple(_decimal(v) for v in row[5:8]) != expected[key]
+                or row[8:] != ['','false','true','','','','','','','']):
+            raise ValueError('Percentage resource differs from bound link calculation')
+        seen.add(key)
+    if seen != expected.keys():
+        raise ValueError('Expected percentage resource missing')
+
+
+def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=None, projection=None):
     def same_price(value, expected):
-        return abs(Decimal(value) - Decimal(expected)) <= Decimal('0.000000001')
+        return abs(_decimal(value) - _decimal(expected)) <= Decimal('0.000000001')
 
     def is_derived(row):
         return row[2].startswith('其他') and row[3].startswith('占') and row[4] == '元' and row[6] == '1'
@@ -152,6 +258,8 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
 
     if not staged:
         old, new = derived_rows(before), derived_rows(after)
+        if projection is not None:
+            _verify_projected_fees(after, projection)
         if old != new:
             # A zero basis is hidden until its first price is entered. Only accept
             # a single known BJ2025 fee on a previously unpriced, unique basis.
@@ -164,10 +272,11 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
             kind, ratio = bases.get(tuple(fee[:5]),(None,None))
             key, = changes
             if (not kind or key not in before or key not in after or before[key][1]!=kind
-                    or any(Decimal(r[6]) for r in before.values() if r[1]==kind and not is_derived(r))
+                    or any(_decimal(r[6]) for r in before.values() if r[1]==kind and not is_derived(r))
                     or fee[8:]!=['','false','true','','','','','','','']
-                    or Decimal(fee[5])<=0 or abs(Decimal(fee[5])-Decimal(after[key][7])*ratio)>Decimal('0.0003')
-                    or Decimal(fee[7])!=Decimal(fee[5]).quantize(Decimal('.01'),rounding='ROUND_HALF_UP')):
+                    or _decimal(fee[5])<=0 or (projection is None and
+                        abs(_decimal(fee[5])-_decimal(after[key][7])*ratio)>Decimal('0.0003'))
+                    or _decimal(fee[7])!=_decimal(fee[5]).quantize(Decimal('.01'),rounding='ROUND_HALF_UP')):
                 raise ValueError('Unexpected initial percentage-based resource')
         before = {identity: row for identity, row in before.items() if not is_derived(row)}
         after = {identity: row for identity, row in after.items() if not is_derived(row)}
@@ -184,15 +293,15 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
             if not peers:
                 raise ValueError('The priced resource could not be located')
             entries = [before[key]] + [before[identity] for identity in peers]
-            quantity = sum(Decimal(row[5]) for row in entries)
+            quantity = sum(_decimal(row[5]) for row in entries)
             candidates = [identity for identity, row in after.items() if identity[:5] == key[:5]
-                          and Decimal(row[5]) == quantity and same_price(row[6], price)]
+                          and _decimal(row[5]) == quantity and same_price(row[6], price)]
             if len(candidates) != 1:
                 raise ValueError('The combined resource quantity differs')
             merged = after.pop(candidates[0])
             if (merged[9:] != before[key][9:] or any(row[9:] != merged[9:] for row in entries)
                     or merged[8] not in {'', source, *(row[8] for row in entries)}
-                    or abs(Decimal(merged[7]) - quantity * Decimal(price)) > Decimal('0.02')):
+                    or abs(_decimal(merged[7]) - quantity * _decimal(price)) > Decimal('0.02')):
                 raise ValueError('The combined resource total or metadata differs')
             observed[key] = merged
             for identity in [key, *peers]:
@@ -209,8 +318,8 @@ def verify_price_batch(before, after, changes, *, staged=False, quote_metadata=N
                     or actual[13] not in (row[13], offer.get('brand')) or not same_price(actual[6], price)
                     # A committed summary can aggregate underlying rounded lines, not
                     # simply round the displayed total quantity times its new unit price.
-                    or abs(Decimal(actual[7]) - (Decimal(row[7]) if staged else
-                        (Decimal(row[5]) * Decimal(price)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')))
+                    or abs(_decimal(actual[7]) - (_decimal(row[7]) if staged else
+                        (_decimal(row[5]) * _decimal(price)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')))
                         > (Decimal('0') if staged else Decimal('0.01'))
                     or actual[8] != source):
                 raise ValueError('Target price or source readback differs')
@@ -255,7 +364,9 @@ def check_history_trial(item, path):
 
 
 def price_command(state, runtime_root, project_id, *, operation, command_id=None, items=(), check_only=False,
-                  assistant_root=None, native_direct=False, trial_history=None):
+                  assistant_root=None, native_direct=False, trial_history=None, basis_sha256=None):
+    if basis_sha256 is not None and (not native_direct or operation != 'apply' or check_only == 'select'):
+        raise ValueError('Archive verification requires native direct price scope')
     if operation not in ('apply', 'controls', '人材机汇总', '预算书'):
         raise Rejected('PRICE_OPERATION_INVALID', 'Unknown price operation')
     reviewed = [reviewed_price(item) for item in items]
@@ -327,6 +438,7 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                             unclassified_price_count=len(unclassified), unclassified_price_rows=unclassified,
                             business_dispatches=0)
 
+            projection = None
             initial = bridge.call('inspect')
             baseline = indexed_summary(initial)
             results = []
@@ -337,9 +449,11 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                 if len(candidates) != 1:
                     raise Rejected('PRICE_TARGET_CHANGED', 'The reviewed resource must resolve to one row')
                 identity, row = candidates[0]
+                if basis_sha256 is not None:
+                    projection = _archive_projection(Path(meta['workcopy_path']), basis_sha256, baseline, identity, price)
                 if 'reviewed_quantity' in item and item['reviewed_quantity']!=row[5]:
                     raise Rejected('PRICE_TARGET_CHANGED','Reviewed resource quantity changed')
-                if Decimal(row[5]) <= 0 or row[9] != 'false':
+                if _decimal(row[5]) <= 0 or row[9] != 'false':
                     raise Rejected('PRICE_TARGET_CHANGED', 'Exact target must still have positive usage and an unlocked price')
                 target = dict(row=row, price=price, source=source, replace='expected_current' in item)
                 check = bridge.call('price.check', expected_target=target)
@@ -357,15 +471,20 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                     raise Rejected('PRICE_NOT_EDITABLE', 'Both reviewed market price and source must be editable')
                 targets[identity] = item, price, source
             if check_only:
-                return dict(status='checked', items=results, save_dispatches=0)
+                return dict(status='checked', items=results, save_dispatches=0,
+                            **({'percentage_basis':projection} if projection is not None else {}))
 
             manager.validate_session(ctx)
+            if projection is not None and file_sha256(Path(meta['workcopy_path'])) != basis_sha256:
+                raise ValueError('Price basis changed before dispatch')
             intent = 'intent.' + uuid.uuid4().hex
             proof = store.put_evidence(project_id, ctx.session_id, 'native_price_batch_preflight',
                 dict(capture=initial, requests=items, identities=list(targets), intent_id=intent,
                      native_direct=native_direct))
             result = dict(command_id=command_id, status='armed_unknown', preflight_evidence_id=proof,
                           runtime=str(runtime))
+            if projection is not None:
+                result['percentage_basis'] = projection
             with store._transaction():
                 store.db.execute('INSERT INTO native_cli_commands VALUES(?,?,?,?,?,?)',
                                  (command_id, project_id, signature, 'armed_unknown', encoded(result), int(time.time()*1000)))
@@ -382,7 +501,8 @@ def price_command(state, runtime_root, project_id, *, operation, command_id=None
                         raise ValueError('Direct price dispatch or native source readback differs')
                     result['quote_source_retained_in_evidence'] = True
                     changes = {identity: (price, actual_source)}
-                    observed = verify_price_batch(baseline, indexed_summary(current), changes, quote_metadata=quotes)
+                    observed = verify_price_batch(baseline, indexed_summary(current), changes, quote_metadata=quotes,
+                                                  projection=projection)
                     return record_price_batch(store, project_id, ctx, result, current, observed, changes, dispatch, quotes)
                 with assistant_link(assistant_root, ctx) as link:
                     for identity, (item, price, source) in targets.items():
@@ -433,7 +553,7 @@ def wait_for_price_modal(bridge, wanted):
     raise ValueError('The expected price confirmation state did not appear')
 
 
-def record_price_batch(store, project_id, ctx, result, capture, observed, changes, dispatch, quotes):
+def record_price_batch(store, project_id, ctx, result, capture, observed, changes, dispatch, quotes, *, expected_result=None):
     evidence = store.put_evidence(project_id, ctx.session_id, 'native_price_readback',
         dict(capture=capture, dispatch=dispatch, preflight_evidence_id=result['preflight_evidence_id']))
     result.pop('error', None)
@@ -448,7 +568,14 @@ def record_price_batch(store, project_id, ctx, result, capture, observed, change
                           metadata_unconfirmed=[field for field, (expected, actual) in fields.items()
                                                 if expected and expected != actual]))
     result.update(status='native_price_batch_verified_not_saved', evidence_id=evidence, save_dispatches=0, items=items)
-    save_result(store, result, 'readback_verified')
+    if expected_result is not None:
+        cas_update_command(
+            store, result['command_id'], expected_phase='armed_unknown', new_phase='readback_verified',
+            new_result=result, expected_result=expected_result, project_id=project_id,
+            error_code='PRICE_COMMAND_CHANGED', message='The original price command changed concurrently',
+        )
+    else:
+        save_result(store, result, 'readback_verified')
     return result
 
 
@@ -484,11 +611,25 @@ def original_direct_receipt(records, runtime, ctx, command_id, before, baseline,
     return receipt
 
 
-def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=False):
+def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=False, basis_sha256=None):
+    if basis_sha256 is not None and (confirm_staged or refresh_view):
+        raise ValueError('Pinned reconciliation must be read-only')
     with closing(Ledger(state)) as store:
         initialize_commands(store)
         entry = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
-        if not entry or entry['phase'] != 'armed_unknown':
+        if not entry:
+            raise Rejected('PRICE_COMMAND_CHANGED', 'An unresolved original price command is required')
+        if (not confirm_staged and entry['phase'] in ('readback_verified', 'no_dispatch_verified')
+                and entry['result']):
+            return verify_terminal_reentry(
+                store,
+                entry,
+                allowed_statuses=_PRICE_REENTRY_STATUSES,
+                allowed_preflight_kinds=('native_price_batch_preflight', 'native_price_preflight'),
+                error_code='PRICE_COMMAND_CHANGED',
+                message='Terminal command does not belong to price reconciliation',
+            )
+        if entry['phase'] != 'armed_unknown':
             raise Rejected('PRICE_COMMAND_CHANGED', 'An unresolved original price command is required')
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (entry['project_id'],)).fetchone()
         with execution_lock(store.root, project['file_id']):
@@ -576,12 +717,40 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                 if blocked:
                     for key, (price, source) in list(completed.items()):
                         row = snapshot.get(key)
-                        if row and Decimal(row[6]) == Decimal(price) and row[8] == '自行询价':
+                        if row and _decimal(row[6]) == _decimal(price) and row[8] == '自行询价':
                             completed[key] = price, row[8]
                     result['quote_source_retained_in_evidence'] = True
-                observed = verify_price_batch(baseline, snapshot, completed, quote_metadata=quotes)
+                projection = result.get('percentage_basis')
+                if basis_sha256 is not None or projection is not None:
+                    if (not direct or blocked or direct.get('setter_accepted') is not True
+                            or len(completed) != 1 or disk['sha256'] != basis_sha256):
+                        raise ValueError('Direct accepted receipt and current archive fingerprint required')
+                    identity, = completed
+                    fresh = _archive_projection(path, basis_sha256, baseline, identity, completed[identity][0],
+                                                reconciled=True)
+                    if projection is not None and any(fresh[k] != projection[k] for k in ('unit','links','derived')):
+                        raise ValueError('Percentage basis differs from original dispatch')
+                    projection = fresh
+                    result['reconciled_percentage_basis'] = projection
+                observed = verify_price_batch(baseline, snapshot, completed, quote_metadata=quotes, projection=projection)
                 result['remaining_targets'] = remaining
-                return record_price_batch(store, ctx.project_id, ctx, result, active, observed, completed, None, quotes)
+                expected_entry_result = None if confirm_staged else entry['result']
+                if not completed:
+                    evidence = store.put_evidence(ctx.project_id, ctx.session_id, 'native_price_readback',
+                        dict(capture=active, dispatch=None, preflight_evidence_id=result['preflight_evidence_id']))
+                    result.pop('error', None)
+                    result.update(status='native_price_batch_no_dispatch_verified', evidence_id=evidence,
+                                  save_dispatches=0, items=[], readonly_reconciled=True, new_business_dispatches=0)
+                    cas_update_command(
+                        store, command_id, expected_phase='armed_unknown', new_phase='no_dispatch_verified',
+                        new_result=result, expected_result=expected_entry_result, project_id=ctx.project_id,
+                        error_code='PRICE_COMMAND_CHANGED', message='The original price command changed concurrently',
+                    )
+                    return result
+                return record_price_batch(
+                    store, ctx.project_id, ctx, result, active, observed, completed, None, quotes,
+                    expected_result=expected_entry_result,
+                )
             if (proof['kind'] != 'native_price_preflight' or proof['session_id'] != ctx.session_id
                     or digest(dict(action_id=command_id, project_id=ctx.project_id, item=before['request'])) != entry['request_digest']):
                 raise Rejected('PRICE_EVIDENCE_MISMATCH', 'The original price preflight and request are required')
@@ -651,5 +820,10 @@ def reconcile_price(state, command_id, *, refresh_view=False, confirm_staged=Fal
                                     dict(capture=active, original=original, source=source, observed_disk_identity=disk))
             result.update(status=status, row=new, evidence_id=ref, source=source,
                           readonly_reconciled=True, new_business_dispatches=0)
-            save_result(store, result, phase)
+            cas_update_command(
+                store, command_id, expected_phase='armed_unknown', new_phase=phase,
+                new_result=result, expected_result=None if confirm_staged else entry['result'],
+                project_id=ctx.project_id, error_code='PRICE_COMMAND_CHANGED',
+                message='The original price command changed concurrently',
+            )
             return result

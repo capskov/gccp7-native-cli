@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 
+from .native_batch_tx import cas_update_command, parse_grid_decimal, verify_terminal_reentry
 from .native_build import TEMPLATES, compile_bridge, profile_path, with_sdk_boundary, BUDGET_PROFILE
 from .native_cli import Rejected, digest, encoded, initialize_commands, runtime_config
 from .native_delete import load_bridge, save_result
@@ -21,9 +22,28 @@ from .price_state import PriceStateChanged, display_decimal, require_unchanged
 from gccp_foundation.execution.session import exact_project_window
 from gccp_foundation.storage.native_save_attempts import NativeSaveAttempts
 
+_RESOURCE_REENTRY_STATUSES = frozenset({
+    'native_material_edit_verified_not_saved',
+    'native_quota_quantity_verified_not_saved',
+    'native_quota_quantity_no_dispatch_verified',
+    'native_concrete_grade_not_changed_verified',
+    'native_section_rename_verified_not_saved',
+    'native_unit_rename_verified_not_saved',
+    'native_project_rename_verified_not_saved',
+    'native_supplement_unit_price_verified_not_saved',
+    'native_supplement_component_price_verified_not_saved',
+})
+
+
+def _parse_decimal(value):
+    try:
+        return parse_grid_decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f'Invalid decimal cell: {value!r}') from exc
+
 
 def main_material_quantity(quota_quantity, content):
-    return (Decimal(quota_quantity) * Decimal(content)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+    return (_parse_decimal(quota_quantity) * _parse_decimal(content)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
 
 
 def normalize_trial_resource_content(value):
@@ -48,7 +68,10 @@ def native_content_plan(value, quota_quantity, market_price=None):
     ROUND_HALF_UP is an opt-in reviewed proposal, not proof of all native tie rules.
     """
     raw = normalize_trial_resource_content(value)
-    quantity = Decimal(str(quota_quantity))
+    try:
+        quantity = Decimal(str(quota_quantity).replace(',', ''))
+    except InvalidOperation as exc:
+        raise Rejected('RESOURCE_PRECISION_INVALID', 'Require a nonnegative reviewed quota quantity') from exc
     if not quantity.is_finite() or quantity < 0:
         raise Rejected('RESOURCE_PRECISION_INVALID', 'Require a nonnegative reviewed quota quantity')
     proposed = Decimal(raw).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
@@ -57,12 +80,17 @@ def native_content_plan(value, quota_quantity, market_price=None):
     native_quantity = quantity * proposed
     result = dict(policy='explicit-reviewed-four-decimal',
                   requested_content=str(value), normalized_source_content=raw, effective_content=effective,
-                  content_delta=str(proposed-Decimal(raw)), original_resource_quantity=str(raw_quantity),
+                  content_delta=str(proposed-Decimal(raw)),
+                  midpoint=(abs(proposed-Decimal(raw)) == Decimal('0.00005')),
+                  original_resource_quantity=str(raw_quantity),
                   effective_resource_quantity=str(native_quantity),
                   resource_quantity_delta=str(native_quantity-raw_quantity),
                   tie_rule='proposed ROUND_HALF_UP; original tie behavior not established')
     if market_price is not None:
-        price=Decimal(str(market_price).replace(',',''))
+        try:
+            price=Decimal(str(market_price).replace(',',''))
+        except InvalidOperation as exc:
+            raise Rejected('RESOURCE_PRECISION_INVALID', 'Invalid market price') from exc
         if not price.is_finite() or price < 0:
             raise Rejected('RESOURCE_PRECISION_INVALID', 'Invalid market price')
         original_amount=(raw_quantity*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
@@ -80,6 +108,37 @@ def exact_decimal_display(value, expected):
         return actual.is_finite() and wanted.is_finite() and actual == wanted
     except (InvalidOperation, AttributeError, TypeError):
         return False
+
+
+def observation_plan(source, effective, parent_quantity, price):
+    # This is a predeclared hypothesis, not a conversion applied to the outbound setter.
+    plan = native_content_plan(source, parent_quantity, price)
+    raw = Decimal(plan['normalized_source_content'])
+    candidate = Decimal(normalize_trial_resource_content(effective))
+    qty = Decimal(str(parent_quantity).replace(',', ''))
+    unit_price = Decimal(plan['reviewed_market_price'])
+    used = candidate*qty
+    amount = (used*unit_price).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+    if (candidate <= 0 or candidate.as_tuple().exponent < -4
+            or not 0 < abs(candidate-raw) <= Decimal('0.00005')
+            or qty <= 0 or unit_price <= 0 or used.as_tuple().exponent < -12
+            or used != used.quantize(Decimal('.0001')) or amount == Decimal(plan['original_amount'])):
+        raise Rejected('RESOURCE_PRECISION_TRIAL_INVALID','Require a discriminating nearest positive four-place hypothesis')
+    return dict(setter_input=str(raw), effective_hypothesis=str(candidate),
+                raw_quantity=plan['original_resource_quantity'], raw_amount=plan['original_amount'],
+                expected_quantity=str(used), expected_amount=str(amount),
+                midpoint=plan['midpoint'], scope='current test resource only; not a default rounding policy')
+
+
+def observe_content(plan, actual):
+    # Accept only the original or the declared effective rendering. The extended
+    # quantity and market amount must independently match the one declared outcome.
+    if (len(actual) != 13 or actual[10:12] != ['false', 'true']
+            or not any(exact_decimal_display(actual[6], plan[k]) for k in ('setter_input','effective_hypothesis'))
+            or not exact_decimal_display(actual[7], plan['expected_quantity'])
+            or not exact_decimal_display(actual[9], plan['expected_amount'])):
+        raise ValueError('Precision observation differs from the declared hypothesis')
+    return dict(plan, displayed=actual[6], quantity=actual[7], amount=actual[9])
 
 
 def verify_content_trial(request, workcopy):
@@ -186,6 +245,7 @@ def select_budget_row(state, runtime_root, project_id, path, *, column=0):
     if type(column) is not int or not 0 <= column < 13:
         raise Rejected('NAVIGATION_COLUMN_INVALID', 'Budget column must be between 0 and 12')
     with closing(Ledger(state)) as store:
+        initialize_commands(store)
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
         if project is None:
             raise Rejected('PROJECT_NOT_BOUND', 'Bind the current project first')
@@ -287,6 +347,10 @@ def edit_material(state, runtime_root, request, *, check_only=False):
     expect_unpriced = request.get('expect_unpriced', False)
     if expect_unpriced and not identity_edit:
         raise Rejected('MATERIAL_PRICE_GUARD_INVALID', '--expect-unpriced requires a material name or specification edit')
+    observe = 'trial_expected_effective' in request
+    if observe and (request['field'] != 'resource-content' or not request.get('trial_content_sha256')
+                    or request.get('native_content_round4')):
+        raise Rejected('RESOURCE_PRECISION_TEST_ONLY','Observation requires exact resource-content trial')
     resource_edit = request['field'] == 'resource-content' or resource_text
     concrete_edit = request['field'] == 'concrete-grade'
     section_edit = request['field'] == 'section-name'
@@ -413,7 +477,12 @@ def edit_material(state, runtime_root, request, *, check_only=False):
             elif resource_edit:
                 quota = budget['current']['values']
                 material = rows(resources)[path]['values']
-                expected_quantity = Decimal(material[7]) if resource_text else Decimal(quota[6]) * Decimal(request['value'])
+                expected_quantity = Decimal(material[7].replace(',', '')) if resource_text else Decimal(quota[6].replace(',', '')) * Decimal(request['value'])
+                if observe:
+                    if material[1] != '材' or material[10:12] != ['false','true']:
+                        raise Rejected('RESOURCE_PRECISION_TEST_ONLY','Only active unfixed ordinary material rows')
+                    observation = observation_plan(request['value'],request['trial_expected_effective'],quota[6],material[8])
+                    expected_quantity = Decimal(observation['expected_quantity'])
                 if request.get('native_content_round4'):
                     plan = native_content_plan(request['requested_content'], quota[6], material[8])
                     if plan['effective_content'] != request['value']:
@@ -517,6 +586,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 raise Rejected('MATERIAL_NOT_EDITABLE', 'GCCP did not expose the field as editable')
             if check_only:
                 result = dict(status='checked', material=material, runtime=str(directory), business_dispatches=0)
+                if observe:
+                    result['observation_plan'] = observation
                 if concrete_edit:
                     result['conversion'] = checked['conversion']
                 if request.get('native_content_round4'):
@@ -594,6 +665,9 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 value_matches = (exact_decimal_display(actual[column], request['value'])
                                  if 'trial_content_sha256' in request else
                                  (actual[column] if text_edit or tree_edit or resource_text else actual[column].replace(',', '')) == request['value'])
+                if observe:
+                    result['precision_observation'] = observe_content(observation, actual)
+                    value_matches = value_matches or exact_decimal_display(actual[column], observation['effective_hypothesis'])
                 if (action.get('business_dispatches') != 1 or action.get('setter_accepted') is not True
                         or not value_matches
                         or read_quantity != expected_quantity
@@ -624,6 +698,8 @@ def edit_material(state, runtime_root, request, *, check_only=False):
                 evidence = store.put_evidence(project_id, ctx.session_id, 'native_material_edit_readback',
                                               dict(capture=after, dispatch=action, preflight_evidence_id=proof))
                 status = 'native_quota_quantity_verified_not_saved' if quota_edit else 'native_material_edit_verified_not_saved'
+                if observe:
+                    status = 'native_precision_observed_not_saved'
                 if section_edit:
                     status = 'native_section_rename_verified_not_saved'
                 if tree_edit:
@@ -807,10 +883,10 @@ def verify_batch_amounts(budget, path):
             continue
         values = row['values']
         if key != path and (key.rsplit('/', 1)[0] != path or values[1] != '主'
-                            or Decimal(values[6]) != main_material_quantity(owner[6], values[5])):
+                            or _parse_decimal(values[6]) != main_material_quantity(owner[6], values[5])):
             raise Rejected('QUANTITY_CHILD_MISMATCH', f'Unverified child quantity at {key}')
-        amount = (Decimal(values[6]) * Decimal(values[7])).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        if not amount.is_finite() or Decimal(values[8]) != amount:
+        amount = (_parse_decimal(values[6]) * _parse_decimal(values[7])).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if not amount.is_finite() or _parse_decimal(values[8]) != amount:
             raise Rejected('QUANTITY_AMOUNT_MISMATCH', f'Quantity and unit price do not verify the amount at {key}')
 
 
@@ -822,21 +898,21 @@ def verify_quantity_readback(ctx, request, target, original, current, after):
             or target['path'] != path or target['material'] != old
             or target['column'] != 4 or target['value'] != request['value']
             or old[4] != request['expected'] or actual[4] != request['value']
-            or Decimal(actual[6]) != Decimal(displayed_quantity(old[3], request.get('evaluated_quantity', request['value'])))
+            or _parse_decimal(actual[6]) != Decimal(displayed_quantity(old[3], request.get('evaluated_quantity', request['value'])))
             or actual[:4] + actual[5:6] + actual[7:8] + actual[9:] !=
                old[:4] + old[5:6] + old[7:8] + old[9:]
             or original.keys() != current.keys()):
         raise Rejected('QUANTITY_READBACK_MISMATCH', 'Original quantity write is not verified')
     if 'batch_id' in request:
         verify_batch_amounts(current, path)
-        delta = Decimal(actual[8]) - Decimal(old[8])
+        delta = _parse_decimal(actual[8]) - _parse_decimal(old[8])
     for key, row in original.items():
         if key == path:
             continue
         previous, observed = row['values'], current[key]['values']
         if path.startswith(key + '/'):
             if 'batch_id' in request and (observed[7] != previous[7] or observed[9] != previous[9]
-                                          or Decimal(observed[8]) - Decimal(previous[8]) != delta):
+                                          or _parse_decimal(observed[8]) - _parse_decimal(previous[8]) != delta):
                 raise Rejected('QUANTITY_AMOUNT_MISMATCH', f'Ancestor amount did not follow the quota at {key}')
             previous, observed = previous[:7] + previous[10:], observed[:7] + observed[10:]
         elif key.startswith(path + '/'):
@@ -847,7 +923,7 @@ def verify_quantity_readback(ctx, request, target, original, current, after):
     return actual
 
 
-def batch_quantity_dispatch(result, data, ctx):
+def batch_quantity_dispatch(result, data, ctx, *, allow_blocked_no_dispatch=False):
     """Recover a completed native receipt even if the CLI stopped before updating its ledger."""
     runtime = Path(result['runtime'])
     request = data['request']
@@ -867,13 +943,17 @@ def batch_quantity_dispatch(result, data, ctx):
     path = request['path']
     expected = dict(path=path, value=request['value'], column=4, material=before[path]['values'],
                     quota=before[path.rsplit('/', 1)[0]]['values'])
+    accepted = (receipt.get('status') == 'observed' and receipt.get('business_dispatches') == 1
+                and receipt.get('setter_accepted') is True)
+    blocked_no_dispatch = (allow_blocked_no_dispatch and receipt.get('status') == 'blocked'
+                           and receipt.get('business_dispatches') == 0
+                           and receipt.get('setter_accepted') is not True)
     if (not re.fullmatch('[0-9a-f]{32}', nonce) or record.get('operation') != 'material.edit'
             or sent.get('operation') != 'material.edit' or sent.get('command_id') != request['batch_id']
             or result['command_id'] != request['command_id'] or sent.get('expected_target') != expected
             or any(r.get('pid') != ctx.pid or r.get('created_filetime') != ctx.created_filetime for r in (sent, receipt))
-            or receipt.get('nonce') != nonce or receipt.get('status') != 'observed'
-            or receipt.get('callback_on_app_thread') is not True or receipt.get('business_dispatches') != 1
-            or receipt.get('setter_accepted') is not True):
+            or receipt.get('nonce') != nonce or receipt.get('callback_on_app_thread') is not True
+            or not (accepted or blocked_no_dispatch)):
         raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'Batch quantity receipt does not identify this edit')
     base = runtime / 'build' / nonce
     if (json.loads(base.with_suffix('.native.intent').read_bytes()) != sent
@@ -885,8 +965,19 @@ def batch_quantity_dispatch(result, data, ctx):
 def reconcile_resource_edit(state, command_id, *, inspector=None):
     """Verify a resource edit from its original dispatch and fresh native snapshot."""
     with closing(Ledger(state)) as store:
+        initialize_commands(store)
         record = store.db.execute('SELECT * FROM native_cli_commands WHERE command_id=?', (command_id,)).fetchone()
-        if record is None or record['phase'] != 'armed_unknown':
+        if record is None:
+            raise Rejected('COMMAND_CHANGED', 'The original unresolved resource command is required')
+        if record['phase'] in ('readback_verified', 'no_dispatch_verified') and record['result']:
+            return verify_terminal_reentry(
+                store, record,
+                allowed_statuses=_RESOURCE_REENTRY_STATUSES,
+                allowed_preflight_kinds=('native_material_edit_preflight',),
+                error_code='COMMAND_CHANGED',
+                message='The terminal command is not a verified resource/quantity edit',
+            )
+        if record['phase'] != 'armed_unknown':
             raise Rejected('COMMAND_CHANGED', 'The original unresolved resource command is required')
         project_id = record['project_id']
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
@@ -900,7 +991,8 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             ctx = SessionContext(**json.loads(project['metadata'])['session'])
             if (evidence['kind'] != 'native_material_edit_preflight' or evidence['session_id'] != ctx.session_id
                     or request['field'] not in ('name', 'content', 'resource-content', 'resource-name',
-                                                'resource-specification', 'quota-name', 'quota-note', 'concrete-grade', 'quantity')
+                                                'resource-specification', 'quota-name', 'quota-note', 'concrete-grade',
+                                                'quantity', 'quantity-expression')
                     or digest(request) != record['request_digest']):
                 raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The verified original resource intent is required')
             profile = profile_path(ctx.profile_id)
@@ -919,14 +1011,19 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                 if (not metadata.get('owned_workcopy') or len(windows) != 1
                         or desktop.process(ctx.pid)['created_filetime'] != ctx.created_filetime):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The original project window is required')
+            blocked_batch_no_dispatch = False
             if request.get('batch_id'):
-                dispatches = [batch_quantity_dispatch(result, data, ctx)]
+                dispatches = [batch_quantity_dispatch(result, data, ctx, allow_blocked_no_dispatch=True)]
+                receipt = dispatches[0].get('receipt') or {}
+                blocked_batch_no_dispatch = (receipt.get('status') == 'blocked'
+                                             and receipt.get('business_dispatches') == 0
+                                             and receipt.get('setter_accepted') is not True)
             else:
                 dispatches = [json.loads(Path(p).read_text(encoding='utf-8')) for p in result['ipc_records']]
                 dispatches = [p for p in dispatches if p['operation'] == 'material.edit']
             if (len(dispatches) != 1 or dispatches[0]['request'].get('outer_intent_id') != data['intent_id']
-                    or dispatches[0]['receipt'].get('setter_accepted') is not True
-                    or dispatches[0]['receipt'].get('business_dispatches') != 1):
+                    or (not blocked_batch_no_dispatch and (dispatches[0]['receipt'].get('setter_accepted') is not True
+                        or dispatches[0]['receipt'].get('business_dispatches') != 1))):
                 raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'One accepted original resource dispatch is required')
             target = dispatches[0]['request']['expected_target']
             before = data['capture']
@@ -952,12 +1049,24 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
             original = rows(source_budget)
             current = rows(target_budget)
             if request['field'] in ('quantity', 'quantity-expression'):
+                if blocked_batch_no_dispatch:
+                    if (after['pid'] != ctx.pid or after['created_filetime'] != ctx.created_filetime
+                            or current != original):
+                        raise Rejected('QUANTITY_READBACK_MISMATCH', 'Unchanged budget required for blocked batch step')
+                    from .native_quantity_batch import reconcile_batch_no_dispatch
+                    return reconcile_batch_no_dispatch(
+                        store, ctx, result, data, dispatches[0], after, expected_child_result=record['result']
+                    )
                 path = request['path']
                 actual = verify_quantity_readback(ctx, request, target, original, current, after)
                 if request.get('batch_id'):
                     from .native_quantity_batch import reconcile_batch_step
-                    return reconcile_batch_step(store, ctx, result, data, dispatches[0], after, actual)
-                return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
+                    return reconcile_batch_step(
+                        store, ctx, result, data, dispatches[0], after, actual, expected_child_result=record['result']
+                    )
+                return record_reconciled_material(
+                    store, project_id, ctx, result, after, dispatches[0], actual, path, expected_result=record['result']
+                )
             if request['field'] == 'concrete-grade':
                 path = request['path']
                 dispatch = dispatches[0]['receipt']
@@ -984,7 +1093,11 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                 result.update(status='native_concrete_grade_not_changed_verified', evidence_id=proof,
                               quota=observed_quota, new_business_dispatches=0)
                 result.pop('error', None)
-                save_result(store, result, 'readback_verified')
+                cas_update_command(
+                    store, command_id, expected_phase='armed_unknown', new_phase='readback_verified',
+                    new_result=result, expected_result=record['result'], project_id=project_id,
+                    error_code='COMMAND_CHANGED', message='The original resource command changed concurrently',
+                )
                 return result
             if request['field'] in ('quota-name', 'quota-note'):
                 path = request['path']
@@ -1001,7 +1114,9 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                         or any(current[key]['values'] != row['values']
                                for key, row in original.items() if key != path)):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'The quota text readback differs')
-                return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
+                return record_reconciled_material(
+                    store, project_id, ctx, result, after, dispatches[0], actual, path, expected_result=record['result']
+                )
             if request['field'] == 'name':
                 path = request['path']
                 owner = path.rsplit('/', 1)[0]
@@ -1017,7 +1132,9 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                                for key, row in original.items() if key != path)):
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH',
                                    'Verify the renamed material and restore its reviewed pricing before reconciliation')
-                return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
+                return record_reconciled_material(
+                    store, project_id, ctx, result, after, dispatches[0], actual, path, expected_result=record['result']
+                )
             if request['field'] == 'content':
                 path = request['path']
                 owner = path.rsplit('/', 1)[0]
@@ -1039,7 +1156,9 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                         old, new = old[:7] + old[10:], new[:7] + new[10:]
                     if old != new:
                         raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'An unrelated budget field changed')
-                return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, path)
+                return record_reconciled_material(
+                    store, project_id, ctx, result, after, dispatches[0], actual, path, expected_result=record['result']
+                )
             owner = target['quota_path']
             old_resource = rows(table(before, '单位'))[request['path']]['values']
             actual = rows(table(after, '单位'))[request['path']]['values']
@@ -1049,7 +1168,7 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                            and (exact_decimal_display(actual[6], request['value']) if 'trial_content_sha256' in request
                                 else actual[6].replace(',', '') == request['value'])
                            and Decimal(actual[7].replace(',', '')) ==
-                               Decimal(original[owner]['values'][6]) * Decimal(request['value']))
+                               Decimal(original[owner]['values'][6].replace(',', '')) * Decimal(request['value']))
             else:
                 matches = (actual[column] == request['value']
                            and actual[1:column] + actual[column+1:] == old_resource[1:column] + old_resource[column+1:])
@@ -1076,10 +1195,13 @@ def reconcile_resource_edit(state, command_id, *, inspector=None):
                     old, new = old[:7] + old[10:], new[:7] + new[10:]
                 if old != new:
                     raise Rejected('RESOURCE_EDIT_EVIDENCE_MISMATCH', 'An unrelated budget field changed')
-            return record_reconciled_material(store, project_id, ctx, result, after, dispatches[0], actual, request['path'])
+            return record_reconciled_material(
+                store, project_id, ctx, result, after, dispatches[0], actual, request['path'],
+                expected_result=record['result'],
+            )
 
 
-def record_reconciled_material(store, project_id, ctx, result, after, dispatch, actual, path):
+def record_reconciled_material(store, project_id, ctx, result, after, dispatch, actual, path, *, expected_result=None):
     proof = store.put_evidence(project_id, ctx.session_id, 'native_material_edit_readback',
         dict(capture=after, dispatch=dispatch['receipt'], preflight_evidence_id=result['preflight_evidence_id']))
     result.update(status='native_material_edit_verified_not_saved', evidence_id=proof,
@@ -1087,7 +1209,14 @@ def record_reconciled_material(store, project_id, ctx, result, after, dispatch, 
                   new_business_dispatches=0)
     result.pop('error', None)
     result.pop('blocker', None)
-    save_result(store, result, 'readback_verified')
+    if expected_result is not None:
+        cas_update_command(
+            store, result['command_id'], expected_phase='armed_unknown', new_phase='readback_verified',
+            new_result=result, expected_result=expected_result, project_id=project_id,
+            error_code='COMMAND_CHANGED', message='The original resource command changed concurrently',
+        )
+    else:
+        save_result(store, result, 'readback_verified')
     return result
 
 

@@ -9,7 +9,7 @@ import uuid
 
 from .native_bootstrap import budget_rows_sha256
 from .native_build import batch_headers, profile_path
-from .native_cli import Rejected, digest
+from .native_cli import Rejected, digest, initialize_commands
 from .native_material_edit import build_material_bridge
 from .native_quantity_batch import budget_snapshot, observed_rows, snapshot_capture
 from .native_worker_support import (Ledger, RuntimeProfile, SessionManager, WindowsDesktop,
@@ -32,6 +32,12 @@ def scan_digest(result):
     return digest({k: result[k] for k in ('identity', 'budget_sha256', 'scope', 'resource_headers', 'items')})
 
 
+def _decimal_cell(text, pattern):
+    if isinstance(text, str) and re.fullmatch(pattern, text):
+        return Decimal(text.replace(',', ''))
+    return None
+
+
 def validate_detail(data, owner, detail, *, section=False):
     width = len(SECTION_HEADERS if section else RESOURCE_HEADERS)
     if (not isinstance(detail, list) or not detail
@@ -41,14 +47,18 @@ def validate_detail(data, owner, detail, *, section=False):
         raise Rejected('RESOURCE_TABLE_INVALID', 'Expected complete flat resource rows')
     if section:
         return  # An anchor summary is only used to verify restoration, never as quota evidence.
+    qty_pattern = r'-?(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,8})?'
+    def norm_qty(value):
+        parsed = _decimal_cell(value, qty_pattern)
+        return parsed if parsed is not None else value
     main = Counter()
     for key, row in data.items():
         v = row['values']
         if key.startswith(owner + '/') and v[1] == '主':
             if key.rsplit('/', 1)[0] != owner:
                 raise Rejected('RESOURCE_MAIN_CHANGED', 'Main material is not a direct quota child')
-            main[tuple(v[i] for i in (0, 2, 3, 6))] += 1
-    actual = Counter(tuple(v[i] for i in (0, 2, 4, 7)) for row in detail if (v := row['values'])[1] == '主')
+            main[(v[0], v[2], v[3], norm_qty(v[6]))] += 1
+    actual = Counter((v[0], v[2], v[4], norm_qty(v[7])) for row in detail if (v := row['values'])[1] == '主')
     if main != actual:
         raise Rejected('RESOURCE_MAIN_CHANGED', 'Resource material identities or quantities differ from budget')
 
@@ -143,10 +153,11 @@ def scan(bridge, ctx, reviewed, baseline, paths, verify, double_read, group_size
 
 def usage_status(current, original):
     """Compare numeric cells only. A changed usage may be intentional."""
-    if not all(isinstance(v, str) and re.fullmatch(r'-?[0-9]{1,16}(?:\.[0-9]{1,20})?', v)
-               for v in (current, original)):
+    pattern = r'-?(?:[0-9]{1,16}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:\.[0-9]{1,20})?'
+    a, b = _decimal_cell(current, pattern), _decimal_cell(original, pattern)
+    if a is None or b is None:
         return 'unknown'
-    return 'unchanged' if Decimal(current) == Decimal(original) else 'different'
+    return 'unchanged' if a == b else 'different'
 
 
 def main_usage_review(items):
@@ -179,15 +190,12 @@ def summarize(items):
             group['uses'].append(use)
             flags = []
             for col, label in ((7, 'quantity'), (8, 'market_price')):
-                try:
-                    # GCCP also returns prices such as 1.6800000000000002. Retain the full text.
-                    pattern = r'-?[0-9]{1,12}(?:\.[0-9]{1,8})?' if col == 7 else r'-?[0-9]{1,16}(?:\.[0-9]{1,20})?'
-                    if not re.fullmatch(pattern, values[col]):
-                        raise InvalidOperation
-                    value = Decimal(values[col])
-                except InvalidOperation:
+                # GCCP also returns prices such as 1.6800000000000002. Retain the full text.
+                pattern = (r'-?(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,8})?'
+                           if col == 7 else r'-?(?:[0-9]{1,16}|[0-9]{1,3}(?:,[0-9]{3}){1,4})(?:\.[0-9]{1,20})?')
+                value = _decimal_cell(values[col], pattern)
+                if value is None:
                     flags.append('unknown_' + label)
-                    value = None
                 if col == 7:
                     qty = value
                     if qty is None or unit == '%' or not unit:
@@ -241,6 +249,7 @@ def scan_resources(state, runtime_root, project_id, expected_sha256, snapshot, p
         validate_paths(paths, data)
     batches = scan_batches(paths, data, group_size, double_read)
     with closing(Ledger(state)) as store:
+        initialize_commands(store)
         project = store.db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
         if not project:
             raise Rejected('PROJECT_NOT_BOUND', 'Original project binding required')
