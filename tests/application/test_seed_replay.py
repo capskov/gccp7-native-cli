@@ -28,7 +28,9 @@ class SeedReplay(TestCase):
     def setUp(self):
         temp=TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root=Path(temp.name)
+        # Production runtime_config resolves the verified worker path before
+        # comparing evidence paths. Match that contract on Windows short TEMP paths.
+        self.root=Path(temp.name).resolve(strict=True)
         build=self.root/'build'
         ipc=self.root/'ipc'
         build.mkdir()
