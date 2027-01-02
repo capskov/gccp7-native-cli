@@ -1,8 +1,8 @@
 # 广联达 GCCP7 原生桥 CLI
 
-**0.6.1.dev6 开发预览（Windows x64）**：从 0.5.2 更新，整合更可靠的批次事务与恢复、原厂只读身份校验、完整层级的取费与总投资联查、项目费用选择和设备台账试验、主材/数量和精度证据，以及新增离线迁移审查。完整变化见 [变更记录](CHANGELOG.md)，实机能力限制见 [适用范围](docs/field-readiness.md)。
+**0.6.1 正式发布（Windows x64）**：从 0.5.2 更新，整合更可靠的批次事务与恢复、原厂只读身份校验、完整层级的取费与总投资联查、项目费用选择和设备台账试验、主材/数量和精度证据，以及新增离线迁移审查。完整变化见 [变更记录](CHANGELOG.md)，实机能力限制见 [适用范围](docs/field-readiness.md)。
 
-这是开发预览源码，已验证的范围和试验功能区分明确；不自动安装或替换 0.5.2 稳定版，不承诺任意版本、完整导入导出或独立 GPB7 文件写入。所有原厂写入只允许正常授权的指定测试副本，保留文件指纹、目标身份、间隔校验和原命令证据。
+这是统一版本的源码，已验证的范围和试验功能区分明确；不自动安装或替换旧版本，不承诺任意版本、完整导入导出或独立 GPB7 文件写入。所有原厂写入只允许正常授权的指定测试副本，保留文件指纹、目标身份、间隔校验和原命令证据。
 
 本版原厂实机验证的 E/F/G/H 费率、零价补项后人工/材料/机械费用分摊及同父三级分部支持，均已保存和重新打开核验。
 
@@ -13,8 +13,8 @@
 **GCCP7 Native CLI** provides native quota lookup, insertion with initial quantity, supplemental items, deletion and audited readback for Glodon GCCP7.
 
 - **Agent 入口**：[命令地图](docs/agent-commands.md) · [主技能](.agents/skills/gccp7-native-cli/SKILL.md) · [llms.txt](llms.txt)
-- **开发预览 v0.6.1.dev6**（Windows x64） · 源码更新；稳定版仍见 [下载与校验](https://github.com/capskov/gccp7-native-cli/releases) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
-- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.6.1.dev6）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
+- **正式版 v0.6.1**（Windows x64） · [下载与校验](https://github.com/capskov/gccp7-native-cli/releases) · [变更记录](CHANGELOG.md) · [诊断与恢复](docs/diagnostics.md)
+- **同一入口，按文件类型分流：** 先运行 `gccp --version`（应显示 0.6.1）。`.GPB6/.GPB7` 走原概算流程；`.GBQ7` 走 [北京 BJ2021 预算兼容流程](docs/bj2021-budget-pilot.md)。预算仅限已验证构建、指定单位、可写测试副本及单条普通 m³ 数字工程量。
 
 整份概算先看[开工路线与工具选择](docs/estimating/efficiency.md)。用[完整联查](docs/estimate-check.md)判断取费和价源能否沿用，再把目标汇成[分批计划](docs/template-plan.md)。单项已确定时直接查对应命令。
 

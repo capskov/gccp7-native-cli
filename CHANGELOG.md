@@ -1,6 +1,6 @@
 # 变更记录 / Changelog
 
-## 0.6.1.dev6 — 开发预览 / Development preview
+## 0.6.1
 
 相较上一个公开版本 **0.5.2**：
 
@@ -10,11 +10,11 @@
 - **材料价格与精度**：显式有效精度假设及原始/有效量价差回读；直接价格比例证据、零派发的候选预览，保留历史报价来源与匹配校验，不猜测未知值。
 - **费用与总投资**：新增独立 `fee-transfer-review` 组合采集、双单位费用联查、原厂措施 16/18 列分别验证、保存—重开证据绑定。项目建设其他费的启用/取消、百分比、固定额及预备费、设备台账与完整汇总为受限试验；不因费率显示为零推断未计费。单单位预备费校验加入完整树/预算与汇总核对。
 - **离线对接与审查**：新增归档/源工作稿 SHA 绑定预检、项目层级/费用迁移审查、原厂回执结构化对账；不自动对原厂派发写入，也不提供独立 GPB7 二进制写入器。
-- **兼容性和测试**：保留 0.5.2 的已有命令；新增大量匿名离线回归、异常与拒绝路径、命令参考同步。实际厂商试验仍仅限匹配版本、正常授权和已验证数据结构。稳定版本不自动替换。
+- **兼容性和测试**：保留 0.5.2 的已有命令；新增大量匿名离线回归、异常与拒绝路径、命令参考同步。实际厂商试验仍仅限匹配版本、正常授权和已验证数据结构。本版统一私有与公开源码，更新命令帮助、版本元数据及文件链接；不会自动替换已安装版本。
 
 ### English summary
 
-Transaction and recovery hardening; scoped read-only entry identity and session evidence; hierarchical quantity, main-material, and price audits; guarded project fee, equipment and reserve trials; and hash-bound archive migration review. The preview neither grants write authorization nor implements a general independent GPB7 writer. Unknown or mismatched results fail closed.
+Transaction and recovery hardening; scoped read-only entry identity and session evidence; hierarchical quantity, main-material, and price audits; guarded project fee, equipment and reserve trials; and hash-bound archive migration review. The release neither grants write authorization nor implements a general independent GPB7 writer. Unknown or mismatched results fail closed.
 
 See [field readiness](docs/field-readiness.md), [expense trials](docs/expense-bidir.md), and [command reference](docs/command-reference.md).
 

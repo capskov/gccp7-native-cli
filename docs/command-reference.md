@@ -61,10 +61,10 @@ options:
 ## gccp quota-candidates
 
 ~~~text
-usage: gccp quota-candidates [-h] --state STATE --runtime-root RUNTIME_ROOT
-                             --project-id PROJECT_ID (--code CODE | --vendor-id VENDOR_ID |
-                             --vendor-ids VENDOR_IDS [VENDOR_IDS ...] | --entry-id ENTRY_ID |
-                             --query-status | --close-query) [--db DB] [--allow-partial]
+usage: gccp quota-candidates [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id
+                             PROJECT_ID
+                             (--code CODE | --vendor-id VENDOR_ID | --vendor-ids VENDOR_IDS [VENDOR_IDS ...] | --entry-id ENTRY_ID | --query-status | --close-query)
+                             [--db DB] [--allow-partial]
 
 options:
   -h, --help            show this help message and exit
@@ -87,16 +87,18 @@ options:
 ## gccp read-open
 
 ~~~text
-usage: gccp read-open [-h] --workcopy WORKCOPY --expected-sha256 EXPECTED_SHA256
-                      --runtime-root RUNTIME_ROOT [--estimate-review | --recheck-estimate JSON |
-                      --session | --unit-path UNIT_PATH | --unit-budget EXACT_NAME |
-                      --unit-budgets JSON | --compare-units JSON | --tab TAB | --ribbon RIBBON]
+usage: gccp read-open [-h] --workcopy WORKCOPY --expected-sha256 EXPECTED_SHA256 --runtime-root
+                      RUNTIME_ROOT
+                      [--fee-transfer-review | --estimate-review | --recheck-estimate JSON | --session | --unit-path UNIT_PATH | --unit-budget EXACT_NAME | --unit-budgets JSON | --compare-units JSON | --tab TAB | --ribbon RIBBON]
 
 options:
   -h, --help            show this help message and exit
   --workcopy WORKCOPY
   --expected-sha256 EXPECTED_SHA256
   --runtime-root RUNTIME_ROOT
+  --fee-transfer-review
+                        Read one or two sibling BJ2025 units, measures, other expenses and root
+                        summary; restore budget
   --estimate-review     Reconcile sibling budgets, fees, all-resource summaries and project amount
   --recheck-estimate JSON
                         Revisit every estimate view against a previous full review
@@ -190,8 +192,8 @@ options:
 ## gccp price-view
 
 ~~~text
-usage: gccp price-view [-h] [--view {预算书,人材机汇总,controls}] --state STATE
-                       --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
+usage: gccp price-view [-h] [--view {预算书,人材机汇总,controls}] --state STATE --runtime-root
+                       RUNTIME_ROOT --project-id PROJECT_ID
 
 options:
   -h, --help            show this help message and exit
@@ -204,13 +206,15 @@ options:
 ## gccp price-apply
 
 ~~~text
-usage: gccp price-apply [-h] --command-id COMMAND_ID --request REQUEST
-                        [--trial-history TRIAL_HISTORY] [--native-direct]
-                        [--assistant-root ASSISTANT_ROOT] [--check-only | --select-only]
-                        --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
+usage: gccp price-apply [-h] [--basis-sha256 BASIS_SHA256] --command-id COMMAND_ID --request
+                        REQUEST [--trial-history TRIAL_HISTORY] [--native-direct]
+                        [--assistant-root ASSISTANT_ROOT] [--check-only | --select-only] --state
+                        STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
 
 options:
   -h, --help            show this help message and exit
+  --basis-sha256 BASIS_SHA256
+                        Pin bound single-unit GPB7 for LiteCost percentage checks
   --command-id COMMAND_ID
   --request REQUEST
   --trial-history TRIAL_HISTORY
@@ -229,11 +233,13 @@ options:
 ## gccp price-reconcile
 
 ~~~text
-usage: gccp price-reconcile [-h] --state STATE --command-id COMMAND_ID [--refresh-view |
-                            --confirm-staged]
+usage: gccp price-reconcile [-h] [--basis-sha256 BASIS_SHA256] --state STATE --command-id
+                            COMMAND_ID [--refresh-view | --confirm-staged]
 
 options:
   -h, --help            show this help message and exit
+  --basis-sha256 BASIS_SHA256
+                        Pin bound single-unit GPB7 for LiteCost percentage checks
   --state STATE
   --command-id COMMAND_ID
   --refresh-view
@@ -243,8 +249,8 @@ options:
 ## gccp template-plan
 
 ~~~text
-usage: gccp template-plan [-h] --estimate ESTIMATE (--draft | --request REQUEST) [--emit-plan |
-                          --emit-section-items] [--snapshot SNAPSHOT]
+usage: gccp template-plan [-h] --estimate ESTIMATE (--draft | --request REQUEST)
+                          [--emit-plan | --emit-section-items] [--snapshot SNAPSHOT]
                           [--review-sha256 REVIEW_SHA256] [--expected-sha256 EXPECTED_SHA256]
                           [--project-id PROJECT_ID] [--after-estimate AFTER_ESTIMATE]
                           [--after-command AFTER_COMMAND] [--state STATE]
@@ -301,8 +307,8 @@ options:
 
 ~~~text
 usage: gccp quota-clone [-h] --state STATE --runtime-root RUNTIME_ROOT --inspector INSPECTOR
-                        --project-id PROJECT_ID --command-id COMMAND_ID --code CODE
-                        --quota-name QUOTA_NAME --unit UNIT --material-code MATERIAL_CODE
+                        --project-id PROJECT_ID --command-id COMMAND_ID --code CODE --quota-name
+                        QUOTA_NAME --unit UNIT --material-code MATERIAL_CODE
                         [--material-name MATERIAL_NAME] [--quantity QUANTITY]
                         [--variants VARIANTS] --parent-section PARENT_SECTION
 
@@ -369,17 +375,16 @@ options:
 ## gccp runtime-prepare
 
 ~~~text
-usage: gccp runtime-prepare [-h] [--db DB] --state STATE --inspector INSPECTOR
-                            --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
-                            --command-id COMMAND_ID (--quantity QUANTITY |
-                            --section-items SECTION_ITEMS) [--expected-sha256 EXPECTED_SHA256]
-                            (--parent-id PARENT_ID | --item-sections |
-                            --parent-section PARENT_SECTION) [--selected-anchor]
-                            [--navigate-anchor] [--entry-id ENTRY_ID] [--vendor-id VENDOR_ID]
-                            [--library-root LIBRARY_ROOT] [--expect-unit EXPECT_UNIT]
-                            [--candidate-evidence CANDIDATE_EVIDENCE] [--item-label ITEM_LABEL]
-                            [--candidate-code CANDIDATE_CODE] [--candidate-unit CANDIDATE_UNIT]
-                            [--candidate-name CANDIDATE_NAME]
+usage: gccp runtime-prepare [-h] [--db DB] --state STATE --inspector INSPECTOR --runtime-root
+                            RUNTIME_ROOT --project-id PROJECT_ID --command-id COMMAND_ID
+                            (--quantity QUANTITY | --section-items SECTION_ITEMS)
+                            [--expected-sha256 EXPECTED_SHA256]
+                            (--parent-id PARENT_ID | --item-sections | --parent-section PARENT_SECTION)
+                            [--selected-anchor] [--navigate-anchor] [--entry-id ENTRY_ID]
+                            [--vendor-id VENDOR_ID] [--library-root LIBRARY_ROOT]
+                            [--expect-unit EXPECT_UNIT] [--candidate-evidence CANDIDATE_EVIDENCE]
+                            [--item-label ITEM_LABEL] [--candidate-code CANDIDATE_CODE]
+                            [--candidate-unit CANDIDATE_UNIT] [--candidate-name CANDIDATE_NAME]
                             [--candidate-specialty CANDIDATE_SPECIALTY]
                             [--save-timeout SAVE_TIMEOUT] [--no-save]
 
@@ -432,8 +437,8 @@ options:
 ## gccp quota-run
 
 ~~~text
-usage: gccp quota-run [-h] [--audit] [--db DB] --state STATE --inspector INSPECTOR
-                      --runtime-root RUNTIME_ROOT --project-id PROJECT_ID --command-id COMMAND_ID
+usage: gccp quota-run [-h] [--audit] [--db DB] --state STATE --inspector INSPECTOR --runtime-root
+                      RUNTIME_ROOT --project-id PROJECT_ID --command-id COMMAND_ID
                       (--quantity QUANTITY | --section-items SECTION_ITEMS)
                       [--expected-sha256 EXPECTED_SHA256] [--review-sha256 REVIEW_SHA256]
                       (--parent-id PARENT_ID | --item-sections | --parent-section PARENT_SECTION)
@@ -531,9 +536,9 @@ options:
 ~~~text
 usage: gccp material-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
                           --command-id COMMAND_ID --path PATH --quota-code QUOTA_CODE
-                          --quota-quantity QUOTA_QUANTITY --quota-note QUOTA_NOTE
-                          --material-code MATERIAL_CODE --expected EXPECTED --value VALUE
-                          --field {name,content,quota-name,quota-note,concrete-grade,quota-price}
+                          --quota-quantity QUOTA_QUANTITY --quota-note QUOTA_NOTE --material-code
+                          MATERIAL_CODE --expected EXPECTED --value VALUE --field
+                          {name,content,quota-name,quota-note,concrete-grade,quota-price}
                           [--quota-name QUOTA_NAME] [--quota-unit QUOTA_UNIT] [--resource-name]
                           [--resource-spec] [--resource-content] [--select-quota SELECT_QUOTA]
                           [--expect-unpriced] [--trial-content-sha256 TRIAL_CONTENT_SHA256]
@@ -642,11 +647,10 @@ options:
 ## gccp quota-quantity-batch
 
 ~~~text
-usage: gccp quota-quantity-batch [-h] --state STATE --runtime-root RUNTIME_ROOT
-                                 --snapshot SNAPSHOT (--request REQUEST |
-                                 --reviewed-plan REVIEWED_PLAN) --project-id PROJECT_ID
-                                 --command-id COMMAND_ID --expected-sha256 EXPECTED_SHA256
-                                 [--check-only] [--audit]
+usage: gccp quota-quantity-batch [-h] --state STATE --runtime-root RUNTIME_ROOT --snapshot
+                                 SNAPSHOT (--request REQUEST | --reviewed-plan REVIEWED_PLAN)
+                                 --project-id PROJECT_ID --command-id COMMAND_ID --expected-sha256
+                                 EXPECTED_SHA256 [--check-only] [--audit]
 
 options:
   -h, --help            show this help message and exit
@@ -783,8 +787,8 @@ options:
 
 ~~~text
 usage: gccp unit-select [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
-                        --project-name PROJECT_NAME --unit-name UNIT_NAME
-                        --expected-section EXPECTED_SECTION [--unit-path UNIT_PATH]
+                        --project-name PROJECT_NAME --unit-name UNIT_NAME --expected-section
+                        EXPECTED_SECTION [--unit-path UNIT_PATH]
                         [--expected-section-path EXPECTED_SECTION_PATH]
                         [--reviewed-file-sha256 REVIEWED_FILE_SHA256]
 
@@ -809,8 +813,8 @@ options:
 ~~~text
 usage: gccp project-save [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
                          --command-id COMMAND_ID [--save-timeout SAVE_TIMEOUT] [--check-only]
-                         [--price-summary] [--after-batch AFTER_BATCH |
-                         --after-section AFTER_SECTION]
+                         [--price-summary]
+                         [--after-batch AFTER_BATCH | --after-section AFTER_SECTION]
 
 options:
   -h, --help            show this help message and exit
@@ -830,10 +834,10 @@ options:
 ## gccp quota-short-drive-factor
 
 ~~~text
-usage: gccp quota-short-drive-factor [-h] --state STATE --runtime-root RUNTIME_ROOT
-                                     --inspector INSPECTOR --project-id PROJECT_ID
-                                     --quantity QUANTITY --command-id COMMAND_ID
-                                     --parent-section PARENT_SECTION [--verify-only]
+usage: gccp quota-short-drive-factor [-h] --state STATE --runtime-root RUNTIME_ROOT --inspector
+                                     INSPECTOR --project-id PROJECT_ID --quantity QUANTITY
+                                     --command-id COMMAND_ID --parent-section PARENT_SECTION
+                                     [--verify-only]
 
 options:
   -h, --help            show this help message and exit
@@ -926,13 +930,25 @@ options:
 ## gccp command-status
 
 ~~~text
-usage: gccp command-status [-h] --state STATE --command-id COMMAND_ID [--include-resources]
-                           [--audit-insert] [--audit-section]
+usage: gccp command-status [-h] --state STATE --command-id COMMAND_ID
+                           [--audit-main-append SAVE_ID BUDGET_JSON SELECTION_JSON]
+                           [--audit-multi-main SAVE_ID BUDGET_JSON DETAIL_JSON]
+                           [--audit-expense ORIGINAL SUMMARY DETAIL]
+                           [--audit-late-save REOPEN_JSON] [--include-resources] [--audit-insert]
+                           [--audit-section]
 
 options:
   -h, --help            show this help message and exit
   --state STATE
   --command-id COMMAND_ID
+  --audit-main-append SAVE_ID BUDGET_JSON SELECTION_JSON
+                        Read-only audit of an existing quota with a newly appended main after
+                        reopen
+  --audit-multi-main SAVE_ID BUDGET_JSON DETAIL_JSON
+                        Read-only audit of a saved, reopened multi-main quota-run
+  --audit-expense ORIGINAL SUMMARY DETAIL
+  --audit-late-save REOPEN_JSON
+                        Read-only match of a late Save receipt and an independent read-open budget
   --include-resources   Include archived resource rows verified for this command
   --audit-insert        Check zero insertion, quantity and materials from a completed no-save
                         quota-run
@@ -1056,9 +1072,9 @@ options:
 ## gccp quota-move-reconcile
 
 ~~~text
-usage: gccp quota-move-reconcile [-h] --state STATE --probe-state PROBE_STATE
-                                 --inspector INSPECTOR --command-id COMMAND_ID
-                                 --expected-sha256 EXPECTED_SHA256
+usage: gccp quota-move-reconcile [-h] --state STATE --probe-state PROBE_STATE --inspector
+                                 INSPECTOR --command-id COMMAND_ID --expected-sha256
+                                 EXPECTED_SHA256
 
 options:
   -h, --help            show this help message and exit
@@ -1100,9 +1116,10 @@ options:
 
 ~~~text
 usage: gccp estimate-report [-h] --snapshot SNAPSHOT [--compare-with PRIOR_REVIEW]
-                            [--template-review] [--state STATE] [--batch-id BATCH_ID |
-                            --section-id SECTION_ID] [--reviewed-plan REVIEWED_PLAN]
-                            [--plan-snapshot PLAN_SNAPSHOT] [--price-period YYYY-MM]
+                            [--template-review] [--state STATE]
+                            [--batch-id BATCH_ID | --section-id SECTION_ID]
+                            [--reviewed-plan REVIEWED_PLAN] [--plan-snapshot PLAN_SNAPSHOT]
+                            [--price-period YYYY-MM]
 
 options:
   -h, --help            show this help message and exit
@@ -1139,8 +1156,8 @@ options:
 ## gccp supplement-price-confirm
 
 ~~~text
-usage: gccp supplement-price-confirm [-h] --state STATE --runtime-root RUNTIME_ROOT
-                                     --command-id COMMAND_ID
+usage: gccp supplement-price-confirm [-h] --state STATE --runtime-root RUNTIME_ROOT --command-id
+                                     COMMAND_ID
 
 options:
   -h, --help            show this help message and exit
@@ -1173,8 +1190,8 @@ options:
 ## gccp quota-supplement-reconcile
 
 ~~~text
-usage: gccp quota-supplement-reconcile [-h] --state STATE --inspector INSPECTOR
-                                       --command-id COMMAND_ID --accept-zero-price
+usage: gccp quota-supplement-reconcile [-h] --state STATE --inspector INSPECTOR --command-id
+                                       COMMAND_ID --accept-zero-price
 
 options:
   -h, --help            show this help message and exit
@@ -1211,11 +1228,10 @@ options:
 
 ~~~text
 usage: gccp quota-formula [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
-                          --command-id COMMAND_ID --path PATH --quota-code QUOTA_CODE
-                          --quota-name QUOTA_NAME --quota-unit QUOTA_UNIT --quota-note QUOTA_NOTE
-                          --expected EXPECTED --expression EXPRESSION
-                          --reviewed-result REVIEWED_RESULT [--check-only]
-                          [--trial-sha256 TRIAL_SHA256] [--variable NAME=VALUE]
+                          --command-id COMMAND_ID --path PATH --quota-code QUOTA_CODE --quota-name
+                          QUOTA_NAME --quota-unit QUOTA_UNIT --quota-note QUOTA_NOTE --expected
+                          EXPECTED --expression EXPRESSION --reviewed-result REVIEWED_RESULT
+                          [--check-only] [--trial-sha256 TRIAL_SHA256] [--variable NAME=VALUE]
 
 options:
   -h, --help            show this help message and exit
@@ -1261,12 +1277,33 @@ options:
 ## gccp handoff-preflight
 
 ~~~text
-usage: gccp handoff-preflight [-h] --handoff HANDOFF [--source SOURCE] [--emit-draft-batches]
+usage: gccp handoff-preflight [-h] --handoff HANDOFF [--source SOURCE]
+                              [--compare-archive COMPARE_ARCHIVE]
+                              [--compare-archive-sha256 COMPARE_ARCHIVE_SHA256]
+                              [--baseline-archive BASELINE_ARCHIVE]
+                              [--baseline-archive-sha256 BASELINE_ARCHIVE_SHA256]
+                              [--fee-target FEE_TARGET] [--fee-target-sha256 FEE_TARGET_SHA256]
+                              [--fee-after FEE_AFTER] [--fee-after-sha256 FEE_AFTER_SHA256]
+                              [--project-scope] [--emit-draft-batches]
 
 options:
   -h, --help            show this help message and exit
   --handoff HANDOFF
   --source SOURCE       Optional original workfile for SHA256 verification
+  --compare-archive COMPARE_ARCHIVE
+                        Offline multi-unit comparison only. Requires source, baseline and both
+                        hashes
+  --compare-archive-sha256 COMPARE_ARCHIVE_SHA256
+  --baseline-archive BASELINE_ARCHIVE
+  --baseline-archive-sha256 BASELINE_ARCHIVE_SHA256
+  --fee-target FEE_TARGET
+                        Offline: single-unit receiver GPB7; requires paired LiteCost, source and
+                        target hash
+  --fee-target-sha256 FEE_TARGET_SHA256
+  --fee-after FEE_AFTER
+                        Optional independently saved GPB7 for structural comparison
+  --fee-after-sha256 FEE_AFTER_SHA256
+  --project-scope       Include investment status (requires --source .lcwork)
   --emit-draft-batches  Include reviewed natural-unit draft items in batches of at most five; no
                         write approval
 ~~~
@@ -1302,7 +1339,11 @@ options:
 usage: gccp fee-rate-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
                           --command-id COMMAND_ID --code CODE --name NAME --formula FORMULA
                           --expected EXPECTED --value VALUE --unit-path UNIT_PATH
-                          [--trial-sha256 TRIAL_SHA256] [--check-only]
+                          [--trial-project-cell {enable,percent,fixed,reserve,equipment,equipment-row,ledger-name,ledger-unit,ledger-quantity,ledger-price}]
+                          [--trial-project-view TRIAL_PROJECT_VIEW]
+                          [--trial-expense-review TRIAL_EXPENSE_REVIEW]
+                          [--trial-expense-plan TRIAL_EXPENSE_PLAN] [--trial-sha256 TRIAL_SHA256]
+                          [--check-only]
 
 options:
   -h, --help            show this help message and exit
@@ -1316,6 +1357,12 @@ options:
   --expected EXPECTED
   --value VALUE
   --unit-path UNIT_PATH
+  --trial-project-cell {enable,percent,fixed,reserve,equipment,equipment-row,ledger-name,ledger-unit,ledger-quantity,ledger-price}
+  --trial-project-view TRIAL_PROJECT_VIEW
+  --trial-expense-review TRIAL_EXPENSE_REVIEW
+                        Original root review for test-copy project selection only
+  --trial-expense-plan TRIAL_EXPENSE_PLAN
+                        Explicit LiteCost off decisions, test-copy only
   --trial-sha256 TRIAL_SHA256
                         Reviewed GPB7 test copy SHA256
   --check-only
@@ -1324,12 +1371,11 @@ options:
 ## gccp measure-rate-edit
 
 ~~~text
-usage: gccp measure-rate-edit [-h] --state STATE --runtime-root RUNTIME_ROOT
-                              --basis-snapshot BASIS_SNAPSHOT --project-id PROJECT_ID
-                              --command-id COMMAND_ID --path PATH --name NAME --formula FORMULA
-                              --expected EXPECTED --value VALUE --trial-sha256 TRIAL_SHA256
-                              --unit-path UNIT_PATH [--check-only]
-                              [--trial-green-profile {安装工程,市政工程}]
+usage: gccp measure-rate-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --basis-snapshot
+                              BASIS_SNAPSHOT --project-id PROJECT_ID --command-id COMMAND_ID
+                              --path PATH --name NAME --formula FORMULA --expected EXPECTED
+                              --value VALUE --trial-sha256 TRIAL_SHA256 --unit-path UNIT_PATH
+                              [--check-only] [--trial-green-profile {安装工程,市政工程}]
                               [--trial-measures18-snapshot TRIAL_MEASURES18_SNAPSHOT]
 
 options:
@@ -1359,8 +1405,8 @@ options:
 
 ~~~text
 usage: gccp fee-policy-edit [-h] --state STATE --runtime-root RUNTIME_ROOT --project-id PROJECT_ID
-                            --command-id COMMAND_ID --field FIELD --expected EXPECTED
-                            --value VALUE --trial-sha256 TRIAL_SHA256 --unit-path UNIT_PATH
+                            --command-id COMMAND_ID --field FIELD --expected EXPECTED --value
+                            VALUE --trial-sha256 TRIAL_SHA256 --unit-path UNIT_PATH
                             --policy-identity POLICY_IDENTITY [--check-only]
 
 options:
@@ -1381,8 +1427,8 @@ options:
 ## gccp supplement-price-verify
 
 ~~~text
-usage: gccp supplement-price-verify [-h] --state STATE --command-id COMMAND_ID
-                                    --inspector INSPECTOR
+usage: gccp supplement-price-verify [-h] --state STATE --command-id COMMAND_ID --inspector
+                                    INSPECTOR
 
 options:
   -h, --help            show this help message and exit
@@ -1395,8 +1441,8 @@ options:
 
 ~~~text
 usage: gccp section-wave-plan [-h] --state STATE --project-id PROJECT_ID --campaign-id CAMPAIGN_ID
-                              --expected-sha256 EXPECTED_SHA256
-                              --candidate-evidence CANDIDATE_EVIDENCE --items ITEMS
+                              --expected-sha256 EXPECTED_SHA256 --candidate-evidence
+                              CANDIDATE_EVIDENCE --items ITEMS
                               (--snapshot SNAPSHOT | --unit-snapshots UNIT_SNAPSHOTS)
                               [--unit-path UNIT_PATH] [--wave-size WAVE_SIZE] [--output OUTPUT]
 
@@ -1421,9 +1467,10 @@ options:
 ## gccp section-wave-audit
 
 ~~~text
-usage: gccp section-wave-audit [-h] --state STATE --manifest MANIFEST (--snapshot SNAPSHOT |
-                               --unit-snapshots UNIT_SNAPSHOTS) [--unit-path UNIT_PATH]
-                               [--emit-next-wave EMIT_NEXT_WAVE] [--diagnose-recovery]
+usage: gccp section-wave-audit [-h] --state STATE --manifest MANIFEST
+                               (--snapshot SNAPSHOT | --unit-snapshots UNIT_SNAPSHOTS)
+                               [--unit-path UNIT_PATH] [--emit-next-wave EMIT_NEXT_WAVE]
+                               [--diagnose-recovery]
 
 options:
   -h, --help            show this help message and exit
@@ -1444,8 +1491,8 @@ options:
 ~~~text
 usage: gccp section-wave-recover [-h] --state STATE --manifest MANIFEST --command-id COMMAND_ID
                                  [--snapshot SNAPSHOT | --unit-snapshots UNIT_SNAPSHOTS]
-                                 [--unit-path UNIT_PATH] [--emit-remaining EMIT_REMAINING |
-                                 --reemit-remaining REEMIT_REMAINING]
+                                 [--unit-path UNIT_PATH]
+                                 [--emit-remaining EMIT_REMAINING | --reemit-remaining REEMIT_REMAINING]
                                  [--recovery-suffix RECOVERY_SUFFIX]
 
 options:
@@ -1467,4 +1514,25 @@ options:
   --recovery-suffix RECOVERY_SUFFIX
                         Continuation command suffix when emitting remaining sub-batch (default
                         r01)
+~~~
+
+## gccp material-append
+
+~~~text
+usage: gccp material-append [-h] --state STATE --runtime-root RUNTIME_ROOT --snapshot SNAPSHOT
+                            --request REQUEST --project-id PROJECT_ID --command-id COMMAND_ID
+                            --trial-sha256 TRIAL_SHA256 [--check-only] [--trial-blank-main]
+
+options:
+  -h, --help            show this help message and exit
+  --state STATE
+  --runtime-root RUNTIME_ROOT
+  --snapshot SNAPSHOT
+  --request REQUEST
+  --project-id PROJECT_ID
+  --command-id COMMAND_ID
+  --trial-sha256 TRIAL_SHA256
+  --check-only
+  --trial-blank-main    Require pristine native default material dialog and explicit main
+                        selection on a trial copy
 ~~~

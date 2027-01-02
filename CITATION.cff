@@ -4,6 +4,6 @@ title: "GCCP7 Native CLI"
 type: software
 authors:
   - name: capskov
-version: 0.6.1.dev6
+version: 0.6.1
 license: GPL-2.0-or-later
 repository-code: "https://github.com/capskov/gccp7-native-cli"
